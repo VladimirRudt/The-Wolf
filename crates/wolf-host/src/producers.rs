@@ -1,7 +1,6 @@
-//! Producers: the plain threads that feed the graph (D13/D15). A producer owns no
-//! contract or storage knowledge — it posts messages into a block's bounded input
-//! buffer and the block maps them. Only the .NET session needs a producer (blocking
-//! reads on the EventPipe stream); the process block samples on its own tick.
+//! Producers: the plain threads that feed the writer (D13). Only the .NET session needs
+//! a producer thread (blocking reads on the EventPipe stream); the process sampler
+//! samples on its own tick.
 //!
 //! - [`session`]: one blocking thread per attached target, reading its EventPipe stream.
 

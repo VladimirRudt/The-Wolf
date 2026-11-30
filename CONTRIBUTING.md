@@ -24,15 +24,16 @@
 - Keep the reference scenario (`docs/architecture.md` §8, `samples/LeakyOrderService`)
   working end to end.
 
-## The dataflow rules of thumb
+## The threading rules of thumb
 
-Blocks (`dataflow.rs`) are the only structural primitive; keep them generic:
+Plain threads and bounded channels; keep the vocabulary small:
 
-- Domain logic lives in handlers (`mapper.rs`, `writer.rs`) and producers
-  (`producers/`) — never in `dataflow.rs`.
-- Everything crossing a thread boundary is a `Record` / `StoreOp` on a bounded buffer.
-  No shared mutable state except the documented lifecycle flags and stats atomics.
-- New workflow = new wiring in `host.rs`, not new vocabulary in the blocks.
+- Domain logic lives in the session mapping (`producers/session.rs`), the sampler
+  (`sampler.rs`) and the writer (`writer.rs`).
+- Everything crossing a thread boundary is a `StoreOp` / `ProcessIn` on a bounded
+  channel. No shared mutable state except the documented lifecycle flags and stats
+  atomics.
+- New wiring goes in `host.rs`, not new vocabulary in the threads.
 
 ## Commands
 
@@ -51,10 +52,10 @@ CI runs fmt, clippy, build and tests on Linux and Windows; keep it green.
   Regenerate expectations with `tools/TraceCheck` (see `CLAUDE.md` for the exact
   commands); check recordings for user names, paths and secrets before committing — every
   `.nettrace` contains the target's command line.
-- Storage behaviour is tested against the sharded layout (`crates/wolf-storage/tests/
-  shard_store.rs`), including the 1M-point write-path budget.
-- The host's graph is tested end to end over an in-memory store
-  (`crates/wolf-host/tests/graph.rs`).
+- Storage behaviour is tested against the single-file layout (`crates/wolf-storage/tests/
+  store.rs`), including the 1M-point write-path budget.
+- The host's session mapping and writer are tested over an in-memory store
+  (`crates/wolf-host/tests/pipeline.rs`).
 
 ## Style
 

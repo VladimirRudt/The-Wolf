@@ -47,7 +47,7 @@ This document is the source of truth for the overall design. Implementation task
 |---|---|---|
 | **.NET collector** (in collector host) | Discover .NET processes, attach over the diagnostics socket, run EventPipe sessions, emit telemetry, execute commands (heap snapshot), write `.briefcase` artifacts, enforce safety limits | Analysis, anomaly detection, long-term storage, talking to the LLM |
 | **Process collector** (in collector host) | Process-level OS memory for any PID (RSS/working set, private bytes, committed, container limit) | Anything runtime-specific |
-| **Storage** | Durable time series, events, metadata, artifact index; retention/downsampling | Analysis |
+| **Storage** | Durable time series, events, metadata, artifact index | Analysis |
 | **Rules engine** | Evaluate rules over telemetry in near real time; write markers; send commands (e.g. take snapshot) | Heavy computation |
 | **Analysis engine** | Dominators, retained size, per-type stats, path to root, snapshot diff; store small result tables | Collection |
 | **MCP server** | High-level tools over storage + analysis; live chart data for the MCP app | Raw-data dumps into LLM context |
@@ -121,31 +121,24 @@ Self-contained, versioned files (e.g. `.briefcase`) carrying their own metadata 
 Rules:
 1. Collectors never persist long-term; they buffer briefly (optionally a small on-disk spool).
 2. All storage access goes through a Rust storage **trait** so DuckDB can be swapped (ClickHouse, VictoriaMetrics) later.
-3. Retention from day one: full-resolution telemetry kept a few days, then downsampled (1 s → 1 min); only last N snapshots or incident-linked snapshots kept.
-4. High-frequency data (allocation-tick reconstruction, ms polling) goes to an in-memory ring buffer for the live UI and is stored only briefly at full resolution.
-5. Timestamps: UTC, nanosecond precision, everywhere (needed to correlate .NET with Postgres later). Also keep a monotonic timestamp for intervals within one process when available.
+3. High-frequency data (allocation-tick reconstruction, ms polling) goes to an in-memory ring buffer for the live UI and is stored only briefly at full resolution.
+4. Timestamps: UTC, nanosecond precision, everywhere (needed to correlate .NET with Postgres later). Also keep a monotonic timestamp for intervals within one process when available.
 
 **Why telemetry is persisted.** Investigation happens after the fact (a rule fires at 03:14, the LLM is asked in the morning). Snapshots answer *what* is in memory and *why* it is alive; stored telemetry answers *when* and *how fast*: when growth started, whether sawtooth bottoms rise, managed vs native, memory around each snapshot marker, before vs after a fix. The live chart and rules work on recent data and use the in-memory ring buffer.
 
-### 4.1 Sharded, time-segmented layout (DuckDB)
+### 4.1 Single-file layout (DuckDB)
 
-The store is a directory, not a file. Each physical shard (one store block fed by the shard's dotnet-gc and process blocks, D14) owns a `shard-NN/` subdirectory and is the single writer of its files:
+The store is one file, `storage.duckdb`, inside the host's `--db` directory. The host's writer thread owns it and is the single writer; every profiling session (target) lands in the same file, so comparing sessions is a plain query — that is the point of the layout.
 
 ```
-<db-dir>/shard-00/
-  meta.duckdb            — targets, series, events, wolf_meta (small, kept indefinitely)
-  longterm.duckdb        — points_1m (downsampled history)
-  seg-YYYY-MM-DD.duckdb  — raw points of one UTC day
+<db-dir>/storage.duckdb   — targets, series, points, events, wolf_meta
 ```
 
-- One DuckDB connection per shard; `meta` is the primary catalog, segments and `longterm` are ATTACHed. Writes to a segment go to the file of the point's UTC day; midnight-straddling flushes split across two segments.
-- Tables: `series` (one row per `SeriesDescriptor`) and `points (series_id, ts_utc_ns, value)` in the segments. Points arrive in time order, so all series are interleaved within each row group (~122,880 rows). Queries skip row groups by `ts` (zone maps) but not by `series_id`; with ~30 series that means reading up to ~30× the needed rows — well under a millisecond at our volume. It only matters with thousands of series per table (see the label rule in §3.2).
-- No index on `series_id`: it slows inserts and zone maps already do the skipping. Constraints in general live only where they are cheap: `series.target` references `targets.id` and `points_1m` is `PRIMARY KEY (series_id, minute)` (one row per bucket, enforced). The append-hot `points` and `events` tables stay keyless — the single writer per shard keeps their references valid and any index would tax every inserted row.
-- **Retention is a file drop, not a DELETE.** Each shard's store block retires its sealed day-segments on a cadence: downsample the segment into `longterm.points_1m` (idempotent anti-join — a crash between downsample and removal is safe to re-run), then remove the file. No delete ever runs against the raw table, so retention never competes with the write path. Retention granularity is one UTC day; the partially covered current day stays raw.
-- `points_1m` keeps `min`, `max`, `avg` and `last` per series per minute: `max` keeps spikes, `min` keeps the sawtooth bottoms (the leak signal, §5), `last` suits step series (gen1/gen2 size after each GC).
-- Events live in `meta.duckdb`, not in segments: lifecycle markers stay available after raw points age out.
-- Reads across shards go through a **query layer** (`QueryStore`): an in-memory connection that ATTACHes every shard's files read-only and unions them. DuckDB allows either one writer or many readers, so the query layer is used after the host stops or against a copy until the MCP server (P4) brokers live reads.
-- Deleted rows free space inside a file for reuse; files never shrink — but segments are deleted whole, so raw retention reclaims disk for real.
+- Tables: `targets`, `series` (one row per `SeriesDescriptor`) and `points (series_id, ts_utc_ns, value)` plus `events (ts_utc_ns, target, kind, data)`. Points arrive in time order, so all series are interleaved within each row group (~122,880 rows). Queries skip row groups by `ts` (zone maps) but not by `series_id`; with ~30 series that means reading up to ~30× the needed rows — well under a millisecond at our volume. It only matters with thousands of series per table (see the label rule in §3.2).
+- No index on `series_id`: it slows inserts and zone maps already do the skipping. Constraints live only where they are cheap: `series.target` references `targets.id`. The append-hot `points` and `events` tables stay keyless — the single writer keeps their references valid and any index would tax every inserted row.
+- **No retention.** Points and events accumulate at full resolution until the file is deleted; nothing ever runs `DELETE`, so nothing ever competes with the write path. DuckDB files never shrink — but with no deletion the high-water mark is simply the data size (~2.6M points/day per target). If long-term history ever matters, reintroduce downsampling (see `docs/scalability-notes.md`); for a local tool it is not needed.
+- Reads go through a **query layer** (`QueryStore`): an in-memory connection that ATTACHes the file read-only. DuckDB allows either one writer or many readers, so the query layer is used after the host stops or against a copy; while the host runs, reads go through the writer thread (`StoreOp::Query`) until the MCP server (P4) brokers live reads.
+- Deleted rows free space inside the file for reuse; the file never shrinks — and since nothing is deleted, that never comes up.
 
 ---
 
@@ -183,9 +176,9 @@ gen 0                   ┘
 | D10 | Privacy by default: no string contents/field values in snapshots unless opted in | Heaps contain secrets/PII |
 | D11 | Collector self-telemetry (own overhead, dropped events) | Distinguish "app slow" from "Mr. Wolf made it slow" |
 | D12 | .NET 6+ targets only (EventPipe requires .NET Core 3.0+) | Modern runtimes |
-| D13 | **Data collection path is hand-written, blocking std I/O on one plain thread per session** (`EventSession::read_chunk`); tokio only for request/response commands and the rest of the host. No actor or streaming frameworks in the collection path | Critical path: full control over threads, buffering and ordering; backpressure is explicit (runtime buffer → pipe → producer thread → bounded block input buffer) |
-| D14 | **Sharded block groups with fixed logical shards.** Per physical shard (default 4): a dotnet-gc block (session telemetry → points/events) and a process block (OS memory, sampling on its own tick), both linked into one store block — the single writer of the shard's store files. Targets placed by `FNV-1a(target_id) % 256` logical buckets → `% N` physical shards. Raw points live in one file per UTC day per shard; retention downsamples a sealed day into `longterm.points_1m` and drops the file. Cross-shard reads union all files (`QueryStore`) | The shard is the unit of parallelism, ordering and failover: scaling is more shards (or hosts, later) remapping whole buckets, never many writers to one file. Drop-file retention never competes with inserts |
-| D15 | **TPL-Dataflow-style blocks, one per subsystem, not a workflow framework.** A block owns one bounded input buffer and a handler; blocks wire with `link_to` and complete by dropping the last producer (completion cascades downstream; posting to a completed/faulted block is declined). Each subsystem is its own block with its own input message type (attach/session items for dotnet-gc, attaches for process, storage ops for store) — the control plane rides the graph as messages. The wiring in `host.rs` is the only place that knows the graph's shape | The graph shape is explicit and inspectable like a TPL Dataflow pipeline; blocks stay testable and reusable (a future UI fan-out or rules evaluator is the same shape) without framework vocabulary leaking into domain code |
+| D13 | **Data collection path is hand-written, blocking std I/O on one plain thread per session** (`EventSession::read_chunk`); tokio only for request/response commands and the rest of the host. No actor or streaming frameworks in the collection path | Critical path: full control over threads, buffering and ordering; backpressure is explicit (runtime buffer → pipe → session thread → bounded writer queue) |
+| D14 | **One writer thread, one store file.** Session threads (one per target) and the process sampler post points and events into a single bounded queue; the writer thread batches and appends to `storage.duckdb`, and is the only reader while the host runs. No retention: data accumulates at full resolution in one file | The volumes are small (~2.6M points/day per target); a single batched writer is orders of magnitude above need. One file makes cross-session comparison a plain query and removes the sharding/segmentation machinery. If scale ever outgrows one writer, shard by target behind the same `Storage` trait (`docs/scalability-notes.md`) |
+| D15 | **Plain threads and bounded `mpsc` channels, no processing framework.** Each subsystem is a named thread with a `recv_timeout` loop (session per target, sampler, writer); the bounded channel is the backpressure point; shutdown is drain-based (the last sender drops → the consumer drains and ends). The wiring in `host.rs` is the only place that knows the shape | The earlier block-graph framework was educational; plain threads are simpler and just as explicit, and each thread is small enough to name |
 
 ---
 

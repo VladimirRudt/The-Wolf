@@ -4,13 +4,13 @@
 
 Mr. Wolf is an AI-targeted memory profiler for .NET. It attaches to an already-running
 process — no restart, no agent — streams memory telemetry over the diagnostics socket
-(EventPipe), stores it locally in a sharded DuckDB layout, and is built to feed an LLM
+(EventPipe), stores it locally in a single-file DuckDB layout, and is built to feed an LLM
 small, pre-computed answers about *what happened and why* instead of raw data dumps.
 
 **Status: early development.** Working today: attach to .NET 6+ processes, live GC/EventCounter
-telemetry + OS memory, sharded time-segmented storage with drop-file retention. Heap
-snapshots (`.briefcase`), analysis, rules and the MCP server are on the
-[roadmap](docs/roadmap.md).
+telemetry + OS memory, single-file storage (`storage.duckdb`) holding every session for
+cross-session comparison. Heap snapshots (`.briefcase`), analysis, rules and the MCP
+server are on the [roadmap](docs/roadmap.md).
 
 ## Quickstart
 
@@ -21,23 +21,23 @@ dotnet run --project samples/LeakyOrderService    # prints its PID
 # Terminal 2: collect (add `watch` for a live view of heap, memory and GCs)
 cargo run -p wolf-host -- 4812                    # ctrl-c to stop
 cargo run -p wolf-host -- watch 4812              # same, with the live terminal view
-cargo run -p wolf-host -- watch                   # pick targets and shards interactively
+cargo run -p wolf-host -- watch                   # pick targets interactively
 ```
 
-Telemetry lands in `wolf.db/shard-NN/` (`meta.duckdb`, one `seg-YYYY-MM-DD.duckdb` per
-day, `longterm.duckdb` for downsampled history). See [INSTALL.md](INSTALL.md) for
+Telemetry lands in `wolf.db/storage.duckdb` — one file with `targets`, `series`,
+`points` and `events` for every session. See [INSTALL.md](INSTALL.md) for
 prerequisites.
 
 ## How it works
 
 - **Collectors are sensors and actuators** — they measure and execute commands (e.g. heap
   snapshot); they never analyze or decide.
-- **The host is a dataflow graph** (TPL-Dataflow style): producer threads post records
-  into bounded block buffers; per shard, a mapper block maps records to storage
-  operations and a writer block persists them. Backpressure is explicit; completion
-  cascades by dropping producers.
-- **Storage is sharded and time-segmented**: one directory per shard, one file per UTC
-  day; retention downsamples a sealed day and deletes its file.
+- **The host is plain threads and bounded channels**: one session thread per target
+  (decode + map + lifecycle), one process sampler, and one DB writer thread that owns
+  the store file. Backpressure is explicit; shutdown drains the queue.
+- **Storage is a single file**: `storage.duckdb` holds every session's points and events,
+  so comparing profiling sessions is a plain query. No retention — data accumulates at
+  full resolution.
 - **Everything is versioned** (wire protocols, file formats) from day one.
 
 The design rationale lives in [docs/architecture.md](docs/architecture.md); the collector
@@ -53,8 +53,8 @@ crates/
   wolf-nettrace    .nettrace (EventPipe stream) parser
   wolf-dotnet      GC correlation, EventCounters decoding, catalogue mapping
   wolf-process     OS process memory sampling (Linux /proc, Windows API)
-  wolf-storage     Storage trait; sharded, day-segmented DuckDB layout + query layer
-  wolf-host        the collector host: dataflow blocks, wiring, CLI binary (mrwolf)
+  wolf-storage     Storage trait; single-file DuckDB layout + read-only query layer
+  wolf-host        the collector host: session/sampler/writer threads, CLI (mrwolf)
   wolf-briefcase   heap snapshot file format (later phases)
 samples/           .NET 10 apps with known memory behaviour (see samples/README.md)
 testdata/          recorded golden streams for parser tests

@@ -1,7 +1,6 @@
-//! The dotnet-gc → store graph over an in-memory shard store: attach via messages,
-//! mapping, batching, lifecycle events, self-telemetry, and the completion cascade.
-//! (Block semantics themselves are unit-tested in `dataflow.rs`, the process block in
-//! `process_block.rs`, placement in `placement.rs`.)
+//! The session-thread mapping and the writer over an in-memory store: registration,
+//! telemetry mapping, batching, lifecycle events, and self-telemetry. (Writer flush-loop
+//! semantics are covered by the host end to end; sampler tests are in `sampler.rs`.)
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -10,12 +9,11 @@ use std::time::Duration;
 use wolf_contract::{TargetId, Timestamp};
 use wolf_dotnet::{DotnetTelemetry, EcSeries, GcKind, GcReason, GcSeries, HeapStats};
 use wolf_host::{
-    BlockHandle, BlockOptions, DotnetGcBlock, GcAttach, GcIn, SelfTelemetry, SessionStatsSnapshot,
-    ShardStats, StoreBlock, StoreConfig, StoreOp, Target, TargetFlags, action_block,
-    transform_block,
+    HostStats, SelfTelemetry, SessionEnd, SessionItem, SessionStatsSnapshot, SessionTarget,
+    StoreOp, TargetFlags, Writer, WriterConfig,
 };
-use wolf_ipc::ProcessInfo;
-use wolf_storage::{ShardStore, Storage};
+use wolf_ipc::{ProcessInfo, SessionId};
+use wolf_storage::{Storage, Store};
 
 const BASE_NS: i64 = 1_760_843_645_000_000_000;
 
@@ -49,89 +47,78 @@ fn process_info() -> ProcessInfo {
     ProcessInfo::for_test(4812, "OrderService")
 }
 
-/// One running shard: a dotnet-gc block linked to a store block over an in-memory store.
-struct Shard {
-    gc_input: Target<GcIn>,
-    store_input: Target<StoreOp>,
-    gc: BlockHandle<DotnetGcBlock>,
-    store: BlockHandle<StoreBlock<ShardStore>>,
+/// A writer over an in-memory store, driven directly (no thread) like the host's writer
+/// loop would: ops in via `handle`, persistence via `flush`.
+struct Rig {
+    writer: Writer<Store>,
+    stats: Arc<HostStats>,
 }
 
-impl Shard {
+impl Rig {
     fn start() -> Self {
-        let stats = Arc::new(ShardStats::default());
-        let mut gc = transform_block(
-            BlockOptions::named("test-dotnet-gc").capacity(64),
-            DotnetGcBlock::new(Arc::clone(&stats)),
+        let stats = Arc::new(HostStats::default());
+        let writer = Writer::new(
+            Store::open_in_memory().expect("store"),
+            Arc::clone(&stats),
+            WriterConfig {
+                flush_interval: Duration::from_millis(10),
+            },
         );
-        let store = action_block(
-            BlockOptions::named("test-store").capacity(256),
-            StoreBlock::new(
-                ShardStore::open_in_memory().expect("store"),
-                Arc::clone(&stats),
-                StoreConfig {
-                    flush_interval: Duration::from_millis(10),
-                    retention: None,
-                },
-            ),
-        );
-        gc.link_to(store.input());
-        Self {
-            gc_input: gc.input(),
-            store_input: store.input(),
-            gc: gc.start(),
-            store: store.start(),
-        }
+        Self { writer, stats }
     }
+}
 
-    /// Attaches the default target: posts `Attach` and returns its lifecycle flags.
-    fn attach(&self) -> TargetFlags {
-        let id = target();
-        let flags = TargetFlags::new();
-        self.gc_input
-            .post(GcIn::Attach(Box::new(GcAttach {
-                id: id.clone(),
-                first_seen: ts(BASE_NS),
-                info: process_info(),
-                gc: GcSeries::new(id.clone()),
-                ec: EcSeries::new(id),
-                flags: flags.clone(),
-            })))
-            .expect("attach");
-        flags
+/// Drains a queue of ops through the writer (mimics the queue drain of `Writer::run`).
+fn drain(rig: &mut Rig, ops: impl IntoIterator<Item = StoreOp>) {
+    for op in ops {
+        rig.writer.handle(op);
     }
+    rig.writer.flush().expect("flush");
+}
 
-    /// Completes the graph (dropping the last input targets cascades completion) and
-    /// returns the store block for inspection. The final flush runs in `complete`.
-    fn finish(self) -> StoreBlock<ShardStore> {
-        drop(self.gc_input);
-        drop(self.store_input);
-        self.gc.join().expect("dotnet-gc thread");
-        self.store.join().expect("store thread")
-    }
+/// The default session target plus the ops its thread announces at start.
+fn session(flags: &TargetFlags) -> (SessionTarget, Vec<StoreOp>) {
+    let id = target();
+    let target = SessionTarget::new(
+        id.clone(),
+        ts(BASE_NS),
+        GcSeries::new(id.clone()),
+        EcSeries::new(id),
+        flags.clone(),
+    );
+    let ops = vec![
+        target.register_op(),
+        target.attached_event(&process_info()),
+        target.started_event(SessionId(1)),
+    ];
+    (target, ops)
 }
 
 #[test]
-fn telemetry_flows_through_the_graph() {
-    let shard = Shard::start();
-    shard.attach();
-    shard
-        .gc_input
-        .post(GcIn::Item {
-            slot: 0,
-            item: wolf_host::SessionItem::Telemetry(DotnetTelemetry::Gc(gc_completed(2))),
-        })
-        .expect("session");
-    let store = shard.finish();
+fn telemetry_flows_through_the_writer() {
+    let mut rig = Rig::start();
+    let flags = TargetFlags::new();
+    let (mut target, ops) = session(&flags);
+    drain(&mut rig, ops);
+
+    let mut mapped = Vec::new();
+    target.map(
+        SessionItem::Telemetry(DotnetTelemetry::Gc(gc_completed(2))),
+        &rig.stats,
+        &mut |op| mapped.push(op),
+    );
+    drain(&mut rig, mapped);
 
     // Attach + GC event: target.attached (wall clock) and dotnet.gc (stream time).
     let id = target();
-    let events = store
+    let events = rig
+        .writer
         .store()
         .events(&id, ts(0)..ts(i64::MAX))
         .expect("events");
     let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
     assert!(kinds.contains(&"target.attached"), "kinds: {kinds:?}");
+    assert!(kinds.contains(&"session.started"), "kinds: {kinds:?}");
     let gc = events
         .iter()
         .find(|event| event.kind == "dotnet.gc")
@@ -144,7 +131,7 @@ fn telemetry_flows_through_the_graph() {
     let gen2 = gc_series.descriptors()[2].clone();
     assert_eq!(gen2.metric(), "dotnet.gc.heap.size");
     assert_eq!(
-        store
+        rig.writer
             .store()
             .points(gen2.id(), ts(0)..ts(i64::MAX))
             .expect("points"),
@@ -158,21 +145,24 @@ fn telemetry_flows_through_the_graph() {
 
 #[test]
 fn stream_end_detaches_the_target_with_a_reason() {
-    let shard = Shard::start();
-    let flags = shard.attach();
-    shard
-        .gc_input
-        .post(GcIn::Item {
-            slot: 0,
-            item: wolf_host::SessionItem::Ended(wolf_host::SessionEnd::StreamClosed),
-        })
-        .expect("ended");
-    let store = shard.finish();
+    let mut rig = Rig::start();
+    let flags = TargetFlags::new();
+    let (mut target, ops) = session(&flags);
+    drain(&mut rig, ops);
+
+    let mut mapped = Vec::new();
+    target.map(
+        SessionItem::Ended(SessionEnd::StreamClosed),
+        &rig.stats,
+        &mut |op| mapped.push(op),
+    );
+    drain(&mut rig, mapped);
     assert!(flags.detached.load(Ordering::Relaxed));
     assert!(!flags.active.load(Ordering::Relaxed));
 
     let id = target();
-    let events = store
+    let events = rig
+        .writer
         .store()
         .events(&id, ts(0)..ts(i64::MAX))
         .expect("events");
@@ -183,18 +173,20 @@ fn stream_end_detaches_the_target_with_a_reason() {
     assert_eq!(detached.data["reason"], serde_json::json!("exited"));
 
     // A stop requested by the host reports "stopped" instead of "exited".
-    let shard = Shard::start();
-    let flags = shard.attach();
+    let mut rig = Rig::start();
+    let flags = TargetFlags::new();
     flags.detaching.store(true, Ordering::Relaxed);
-    shard
-        .gc_input
-        .post(GcIn::Item {
-            slot: 0,
-            item: wolf_host::SessionItem::Ended(wolf_host::SessionEnd::StreamClosed),
-        })
-        .expect("ended");
-    let store = shard.finish();
-    let events = store
+    let (mut target, ops) = session(&flags);
+    drain(&mut rig, ops);
+    let mut mapped = Vec::new();
+    target.map(
+        SessionItem::Ended(SessionEnd::StreamClosed),
+        &rig.stats,
+        &mut |op| mapped.push(op),
+    );
+    drain(&mut rig, mapped);
+    let events = rig
+        .writer
         .store()
         .events(&id, ts(0)..ts(i64::MAX))
         .expect("events");
@@ -207,21 +199,24 @@ fn stream_end_detaches_the_target_with_a_reason() {
 
 #[test]
 fn a_stream_error_records_session_lost_and_detached() {
-    let shard = Shard::start();
-    let flags = shard.attach();
+    let mut rig = Rig::start();
+    let flags = TargetFlags::new();
+    let (mut target, ops) = session(&flags);
+    drain(&mut rig, ops);
+
     let error = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "pipe broke");
-    shard
-        .gc_input
-        .post(GcIn::Item {
-            slot: 0,
-            item: wolf_host::SessionItem::Ended(wolf_host::SessionEnd::Io(error)),
-        })
-        .expect("ended");
-    let store = shard.finish();
+    let mut mapped = Vec::new();
+    target.map(
+        SessionItem::Ended(SessionEnd::Io(error)),
+        &rig.stats,
+        &mut |op| mapped.push(op),
+    );
+    drain(&mut rig, mapped);
     assert!(flags.detached.load(Ordering::Relaxed));
 
     let id = target();
-    let events = store
+    let events = rig
+        .writer
         .store()
         .events(&id, ts(0)..ts(i64::MAX))
         .expect("events");
@@ -243,41 +238,40 @@ fn a_stream_error_records_session_lost_and_detached() {
 
 #[test]
 fn self_telemetry_reports_wolf_series() {
-    let shard = Shard::start();
+    let mut rig = Rig::start();
     let host = TargetId::new(1, 1_760_843_645, "srv-a").expect("host target");
     let telemetry = SelfTelemetry::new(host.clone());
     let events_received = telemetry.descriptors()[0].id();
     let events_dropped = telemetry.descriptors()[1].id();
-    // The host posts its own telemetry straight into the store block.
-    shard
-        .store_input
-        .post(StoreOp::Register {
-            target: host.clone(),
-            first_seen: ts(BASE_NS),
-            descriptors: telemetry.descriptors().to_vec().into_boxed_slice(),
-        })
-        .expect("register self");
+    // The host posts its own telemetry straight into the writer.
+    let mut ops = vec![StoreOp::Register {
+        target: host.clone(),
+        first_seen: ts(BASE_NS),
+        descriptors: telemetry.descriptors().to_vec().into_boxed_slice(),
+    }];
     let totals = SessionStatsSnapshot {
         events: 42,
         dropped: 1,
         bytes: 4096,
         ..Default::default()
     };
-    for point in telemetry.points(ts(BASE_NS + 1_000), &totals, 1_000_000) {
-        shard
-            .store_input
-            .post(StoreOp::Point(point))
-            .expect("point");
-    }
-    let store = shard.finish();
+    ops.extend(
+        telemetry
+            .points(ts(BASE_NS + 1_000), &totals, 1_000_000)
+            .into_iter()
+            .map(StoreOp::Point),
+    );
+    drain(&mut rig, ops);
 
-    let received = store
+    let received = rig
+        .writer
         .store()
         .points(events_received, ts(0)..ts(i64::MAX))
         .expect("received points");
     assert_eq!(received.len(), 1);
     assert_eq!(received[0].value, 42.0);
-    let dropped = store
+    let dropped = rig
+        .writer
         .store()
         .points(events_dropped, ts(0)..ts(i64::MAX))
         .expect("dropped points");
@@ -285,7 +279,7 @@ fn self_telemetry_reports_wolf_series() {
 
     // The host registered itself as a target.
     assert_eq!(
-        store.store().targets().expect("targets"),
+        rig.writer.store().targets().expect("targets"),
         [wolf_storage::TargetInfo {
             id: host,
             first_seen: ts(BASE_NS),

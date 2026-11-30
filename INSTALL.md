@@ -27,20 +27,18 @@ Start a sample app (it prints its PID), then attach:
 
 ```sh
 dotnet run --project samples/LeakyOrderService   # or SteadyAllocator / LohChurn / NativeLeak
-mrwolf --db wolf.db --shards 4 <pid> [<pid>...]
+mrwolf --db wolf.db <pid> [<pid>...]
 ```
 
-- `--db <dir>` — store directory; one `shard-NN/` subdirectory per shard
-  (default: `wolf.db`). Not a single file.
-- `--shards <n>` — physical shards: one mapper → writer block pair each (default: 4).
-  Targets are placed by stable hash, so changing this never reshuffles old files.
+- `--db <dir>` — store directory; everything lands in one `storage.duckdb` file inside
+  it (default: `wolf.db`).
 - Stop with ctrl-c: sessions are stopped gracefully, buffers drained, everything flushed.
 
 While running, the host prints a status line per minute (targets, events, drops, points
 written). The store can be inspected after the host stops with any DuckDB client —
-`QueryStore` unions all shard files (`targets`, `series`, `events`, `points`,
-`points_1m`); live reads while the host is running are not supported yet (DuckDB allows
-one writer *or* many readers per file).
+`QueryStore` attaches the file read-only (`targets`, `series`, `events`, `points`); live
+reads while the host is running are not supported yet (DuckDB allows one writer *or*
+many readers per file).
 
 ## Verify the checkout
 

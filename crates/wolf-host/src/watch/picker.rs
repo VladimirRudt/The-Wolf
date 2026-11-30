@@ -1,10 +1,9 @@
 //! The `mrwolf watch` setup screen (P1-9), shown when `watch` gets no pids: pick the .NET
-//! processes to attach and the physical shard count before the graph is built. Process
-//! command lines come from `ProcessInfo` over the diagnostics endpoint; the scan runs on
-//! a throwaway tokio runtime because `run()` builds the real one later.
+//! processes to attach before the host starts. Process command lines come from
+//! `ProcessInfo` over the diagnostics endpoint; the scan runs on a throwaway tokio
+//! runtime because `run()` builds the real one later.
 //!
-//! Keys: `↑`/`↓` move, `Space` toggle, `←`/`→` shards, `r` rescan, `Enter` start,
-//! `q`/`Esc` cancel.
+//! Keys: `↑`/`↓` move, `Space` toggle, `r` rescan, `Enter` start, `q`/`Esc` cancel.
 
 use std::collections::BTreeSet;
 
@@ -24,23 +23,20 @@ struct ProcessRow {
     desc: String,
 }
 
-/// What the picker returns: the selected pids and the shard count.
+/// What the picker returns: the selected pids.
 #[derive(Debug)]
 pub struct PickerResult {
     pub pids: Vec<u32>,
-    pub shards: u16,
 }
 
-const MAX_SHARDS: u16 = 64;
 const DESC_CAP: usize = 80;
 
 /// Runs the setup screen. `None` means the user cancelled (or no .NET process exists).
-pub fn pick_targets(initial_shards: u16) -> Option<PickerResult> {
+pub fn pick_targets() -> Option<PickerResult> {
     let mut picker = Picker {
         processes: scan(),
         cursor: 0,
         selected: BTreeSet::new(),
-        shards: initial_shards.max(1),
     };
     if picker.processes.is_empty() {
         eprintln!(
@@ -67,12 +63,6 @@ pub fn pick_targets(initial_shards: u16) -> Option<PickerResult> {
                 KeyCode::Up | KeyCode::Char('k') => picker.move_cursor(-1),
                 KeyCode::Down | KeyCode::Char('j') => picker.move_cursor(1),
                 KeyCode::Char(' ') => picker.toggle(),
-                KeyCode::Left | KeyCode::Char('-') => {
-                    picker.shards = picker.shards.saturating_sub(1).max(1);
-                }
-                KeyCode::Right | KeyCode::Char('+') => {
-                    picker.shards = (picker.shards + 1).min(MAX_SHARDS);
-                }
                 KeyCode::Char('r') => {
                     picker.processes = scan();
                     picker.cursor = 0;
@@ -89,7 +79,6 @@ struct Picker {
     cursor: usize,
     /// Selected pids; a set keeps toggle idempotent and the result sorted.
     selected: BTreeSet<u32>,
-    shards: u16,
 }
 
 impl Picker {
@@ -113,7 +102,6 @@ impl Picker {
         }
         Some(PickerResult {
             pids: self.selected.iter().copied().collect(),
-            shards: self.shards,
         })
     }
 
@@ -123,7 +111,7 @@ impl Picker {
             Constraint::Length(1), // title
             Constraint::Length(1), // blank
             Constraint::Min(3),    // process list
-            Constraint::Length(2), // shards + blank
+            Constraint::Length(1), // blank
             Constraint::Length(1), // help
         ])
         .split(frame.area());
@@ -167,20 +155,8 @@ impl Picker {
         );
 
         frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("physical shards ", label),
-                Span::raw(format!("◀ {:>2} ▶", self.shards)),
-                Span::styled(
-                    "   (one dotnet-gc + process → store block group each)",
-                    label,
-                ),
-            ])),
-            chunks[3],
-        );
-
-        frame.render_widget(
             Paragraph::new(Span::styled(
-                "↑/↓ move · Space toggle · ←/→ shards · r rescan · Enter start · q cancel",
+                "↑/↓ move · Space toggle · r rescan · Enter start · q cancel",
                 label,
             )),
             chunks[4],

@@ -2609,7 +2609,6 @@ dependencies = [
 name = "wolf-host"
 version = "0.1.0"
 dependencies = [
- "crossbeam-queue",
  "crossterm",
  "ratatui",
  "serde_json",

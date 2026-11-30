@@ -1,7 +1,7 @@
-//! `mrwolf [--db DIR] [--shards N] <pid>...` — attach to running .NET processes and
-//! collect until ctrl-c. `mrwolf watch [--db DIR] [--shards N] [pid]...` — the same, with
-//! a live terminal view (P1-9); without pids it first shows a picker for targets and the
-//! shard count. Thin: argument parsing and the final report; the logic is in the library.
+//! `mrwolf [--db DIR] <pid>...` — attach to running .NET processes and collect until
+//! ctrl-c. `mrwolf watch [--db DIR] [pid]...` — the same, with a live terminal view
+//! (P1-9); without pids it first shows a target picker. Thin: argument parsing and the
+//! final report; the logic is in the library.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,12 +23,6 @@ fn main() -> ExitCode {
                 };
                 config.db_dir = PathBuf::from(path);
             }
-            "--shards" => {
-                let Some(shards) = args.next().and_then(|s| s.parse::<u16>().ok()) else {
-                    return usage();
-                };
-                config.shards = shards;
-            }
             "--help" | "-h" => {
                 usage();
                 return ExitCode::SUCCESS;
@@ -45,12 +39,11 @@ fn main() -> ExitCode {
     if watch {
         config.watch = true;
         if config.pids.is_empty() {
-            // No pids on the command line: pick targets (and shards) interactively.
-            let Some(picked) = wolf_host::pick_targets(config.shards) else {
+            // No pids on the command line: pick targets interactively.
+            let Some(picked) = wolf_host::pick_targets() else {
                 return ExitCode::SUCCESS; // cancelled, or nothing to attach to
             };
             config.pids = picked.pids;
-            config.shards = picked.shards;
         }
     }
     if config.pids.is_empty() {
@@ -69,8 +62,8 @@ fn main() -> ExitCode {
                 report.sources.events,
                 report.sources.dropped,
                 report.sources.bytes,
-                report.shards.points_written,
-                report.shards.events_written,
+                report.storage.points_written,
+                report.storage.events_written,
                 report.sample_errors,
             );
             ExitCode::SUCCESS
@@ -85,13 +78,13 @@ fn main() -> ExitCode {
 fn usage() -> ExitCode {
     eprintln!(
         "mrwolf {} — attach to running .NET processes and store their telemetry\n\
-         usage: mrwolf [--db <dir>] [--shards <n>] <pid>...\n\
-         \x20       mrwolf watch [--db <dir>] [--shards <n>] [pid]...\n\
+         usage: mrwolf [--db <dir>] <pid>...\n\
+         \x20       mrwolf watch [--db <dir>] [pid]...\n\
          \n\
          watch         collect and show a live terminal view (charts, GC log, storage\n\
-         \x20             queries); without pids, pick targets and shards interactively\n\
-         --db <dir>    store directory with one shard-NN/ per shard (default: wolf.db)\n\
-         --shards <n>  physical shards, one dotnet-gc + process → store block group each (default: 4)\n\
+         \x20             queries); without pids, pick targets interactively\n\
+         --db <dir>    store directory; everything lands in storage.duckdb inside it\n\
+         \x20             (default: wolf.db)\n\
          <pid>...      pids of .NET processes to watch; stop with ctrl-c",
         env!("CARGO_PKG_VERSION")
     );

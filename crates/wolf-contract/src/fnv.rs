@@ -1,6 +1,5 @@
 /// FNV-1a 64-bit. Hand-rolled because std's hashers are not guaranteed stable across
-/// releases. Also used outside the contract (shard placement hashing in the host), where
-/// the same stability guarantee is required.
+/// releases; series ids are identity, so the hash must never change between releases.
 #[derive(Debug)]
 pub struct Fnv1a(u64);
 

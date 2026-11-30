@@ -1,23 +1,47 @@
-# Scalability notes — sharded dataflow architecture
+# Scalability notes — one writer today, sharding deferred
 
-> Working notes from the 2026 scalability redesign of `wolf-host`/`wolf-storage`. The
-> normative design lives in `docs/architecture.md` (§4.1, D13, D14); this file collects
-> the reasoning, the industry references, and what is still deferred.
+> Working notes on the `wolf-host`/`wolf-storage` shape. The normative design lives in
+> `docs/architecture.md` (§4.1, D13, D14); this file collects the reasoning, the industry
+> references, and the scale-out design we deliberately did *not* build yet.
 
 ## The question
 
-The original host had one router thread: it drained every source's ring, mapped messages,
-batched, wrote to one DuckDB file, and also ran retention on the side. Two concerns:
+The original host was built for education: a TPL-Dataflow-style block graph with four
+shards, each a mapper block → writer block pair over its own `shard-NN/` directory, plus
+drop-file retention with downsampling into `longterm.duckdb`. That design answers scale
+questions the project does not have: the workload is a local tool watching a handful of
+processes at ~30 series × 1 Hz per target (~2.6M points/day per target), and a single
+batched DuckDB writer is orders of magnitude above that. So the sharding, the block
+framework and the retention machinery were removed.
 
-1. One router "looks" like a bottleneck.
-2. The router mixed too many jobs: routing, mapping, writing, retention scheduling.
+## What we have now (D13/D14/D15)
 
-## What the literature/industry says
+```
+session thread per target ─┐
+process sampler thread ────┼─► bounded sync_channel ─► writer thread ─► storage.duckdb
+self-telemetry ────────────┘     (backpressure point)   (single writer, batched flush)
+```
+
+1. **One writer thread, one store file.** Everything — targets, series, points, events —
+   lands in `storage.duckdb`; comparing profiling sessions is a plain query.
+2. **Session threads own their mapping.** One thread per target: decode, map to
+   points/events, emit lifecycle events. No shared target table, no routing slots.
+3. **Bounded queue = backpressure.** A full writer queue blocks the producers; the
+   pipe fills, the runtime drops, the parser counts the sequence gaps (D13).
+4. **No retention.** Nothing ever runs `DELETE`; the write path never contends with
+   maintenance. DuckDB files never shrink, but with no deletion the size is just the
+   data. For a local tool, disk is reclaimed by deleting the file.
+5. **Reads while the host runs go through the writer** (`StoreOp::Query`); after the
+   host stops, `QueryStore` ATTACHes the file read-only.
+
+Blocks and TPL-Dataflow vocabulary are gone; each subsystem is a named thread with a
+`recv_timeout` loop, and the wiring in `host.rs` is the only place that knows the shape.
+
+## What the literature/industry says (unchanged)
 
 - **SEDA** (Welsh, Culler, Brewer, 2001 — [paper](https://www.mdw.la/papers/seda-sosp01.pdf)):
   decompose into *stages connected by bounded queues*; overload must be visible at
-  enqueue time (backpressure / load shedding at ingress). Cassandra's stage pools descend
-  from this.
+  enqueue time (backpressure / load shedding at ingress).
 - **OpenTelemetry Collector** ([architecture](https://signoz.io/blog/opentelemetry-architecture/)):
   `receivers → processors → exporters` pipelines; batching and memory limiting are their
   own stages; scale-out is horizontal (agent → gateway), never one giant collector.
@@ -31,79 +55,54 @@ batched, wrote to one DuckDB file, and also ran retention on the side. Two conce
   writer*, never many writers to one structure.
 
 One-sentence summary: **scale by adding partitions and processes, not writers; keep each
-stage small enough to name.**
+stage small enough to name.** The current design keeps the second half (every stage is
+named) and defers the first (one partition: the writer thread).
 
-## Key reframe
+## Deferred: the scale-out design, if we ever need it
 
 "The single writer" does not mean one thread for the whole system. It means **one writer
-per partition, many partitions**. The partition (shard) is the unit of parallelism,
-ordering, retention, and failover. Our natural partition key is `target_id` — stable,
-coordination-free, and all ordering requirements are per-series (hence per-target).
+per partition, many partitions**. Our natural partition key is `target_id` — stable,
+coordination-free, and all ordering requirements are per-series (hence per-target). If a
+single writer ever saturates:
 
-## What we built (D14)
-
-```
-producers  →  bounded block input buffers  →  per shard: mapper block → writer block
-                                                 └ single writer of shard-NN/ files
-
-<db-dir>/shard-00/
-  meta.duckdb            — targets, series, events, wolf_meta
-  longterm.duckdb        — points_1m (downsampled history)
-  seg-YYYY-MM-DD.duckdb  — raw points of one UTC day
-```
-
-1. **Sharded block pairs** — N mapper → writer pairs (default 4), each owning its
-   targets exclusively; zero shared mutable state between shards.
-2. **One store directory per shard**, one DuckDB connection, ATTACHed segment catalogs
-   (`appender_to_catalog_and_db` for writes).
-3. **Day-segment files + drop-file retention** — retention downsamples a sealed day into
-   `longterm.points_1m` (idempotent anti-join) and removes the file. No DELETE on the raw
-   table; retention never competes with inserts; disk is actually reclaimed.
-4. **Fixed 256 logical shards + placement map** — `FNV-1a(target_id) % 256 % N`. Changing
-   the physical count remaps whole buckets; old files stay put (the query layer unions
-   everything). This answers the "autoscaling reshuffles data" objection: you remap
-   placement, you never reshard data.
-5. **QueryStore** — read-only union over all shard files; the surface for CLI/MCP/TUI.
-
-Blocks follow TPL Dataflow semantics (D15): each block owns one bounded input buffer and
-a handler; blocks wire with `link_to`, and dropping the last `Target` clone of a block's
-input completes it — completion cascades downstream, so graceful shutdown falls out of
-Drop. Posting to a completed/faulted block is declined. The control plane (`Attach`,
-`RegisterSelf`, `SessionStarted`) rides the graph as records; target slots are assigned
-per shard in attach order. The graph's shape lives only in the wiring (`host.rs`).
-Concrete blocks: per shard a mapper block → writer block link, fed by plain producer
-threads (session per target, process sampler) posting into the mapper's input buffer.
-
-## High-load scenarios and the mechanism that answers each
+- **Shard by target**: N writer threads over N store files, targets placed by
+  `FNV-1a(target_id) % 256` logical buckets → `% N` physical writers (Kafka-style
+  over-partitioning: changing the physical count remaps whole buckets, never reshuffles
+  data). The `Storage` trait (D7) is the seam: each writer owns its `Store`, the query
+  layer unions the files.
+- **Time-segmentation + drop-file retention** comes back with it: one file per UTC day
+  per writer, retention downsamples a sealed day into `points_1m` (idempotent
+  anti-join) and drops the file — no `DELETE` ever competes with inserts, and disk is
+  actually reclaimed. `min` keeps the sawtooth bottoms (the leak signal,
+  `docs/architecture.md` §5), `max` keeps spikes, `last` suits step series.
+- **Multi-host placement**: the 256-bucket map extends to `bucket_range → host`
+  assignment with replication + store-side dedup (`(series_id, ts_utc_ns)` is a natural
+  idempotency key).
 
 | Scenario | First bottleneck | Mechanism |
 |---|---|---|
-| Many targets, one host | CPU on parse/mapping | More shards; mapping is pure and parallel per target |
+| Many targets, one host | CPU on parse/mapping | More writer shards; mapping already runs per target on session threads |
 | One host not enough | — | Target→host hash sharding, vmagent-style; `target_id` needs no protocol change |
-| Storage slower than ingestion | DuckDB write latency | *(deferred)* durable spool/WAL + tiered load shedding; drop-file retention already removes the DELETE contention |
-| Burst from one target (GC storm) | one source's ring | Per-shard isolation: a hot target saturates one shard, others unaffected |
+| Storage slower than ingestion | DuckDB write latency | *(deferred)* durable spool/WAL + tiered load shedding |
+| Burst from one target (GC storm) | the writer queue | With shards: a hot target saturates one shard, others unaffected |
 
 ## Deferred / open
 
-- **Durable spool (WAL)** between producers and blocks: per-shard segment files, ack
-  after writer flush, replay on restart; tiered load shedding when full (gen0 summaries and
-  counters first, lifecycle events last). Listed in roadmap Phase 5.
-- **Live cross-shard reads while the host runs**: DuckDB allows one writer *or* many
-  readers per file. Today `QueryStore` works after the host stops (or on a copy). The MCP
-  server (P4) will need to broker live reads — e.g. query-through-block or a read
-  replica handoff.
-- **Multi-host placement**: the 256-bucket map is ready for `bucket_range → host`
-  assignment with replication + store-side dedup (`(series_id, ts_utc_ns)` is a natural
-  idempotency key).
+- **Durable spool (WAL)** between producers and the writer: spool files, ack after writer
+  flush, replay on restart; tiered load shedding when full (gen0 summaries and counters
+  first, lifecycle events last). Listed in roadmap Phase 5.
+- **Live reads for the MCP server (P4)** while the host runs: today the writer answers
+  `StoreOp::Query`; the MCP server will need its own brokered reads — e.g.
+  query-through-writer or a read-replica handoff.
+- **Downsampling** for long-term history: reintroduce `points_1m`-style aggregation if
+  retention returns; until then nothing ages out.
 - Storage-engine swap (ClickHouse/VictoriaMetrics) stays possible via the `Storage`
-  trait (D7); the original single-file `DuckDbStore` was removed once `ShardStore`
-  replaced it.
+  trait (D7).
 
 ## Verification state
 
-- `wolf-storage`: shard segmentation, unioned reads, drop-file retention with longterm
-  aggregate check, reopen persistence, cross-shard `QueryStore` — all tested
-  (`tests/shard_store.rs`, `shard.rs` unit tests).
-- `wolf-host`: graph-level tests over an in-memory store (`tests/graph.rs`), block
-  semantics unit tests (`dataflow.rs`), placement stability/spread (`placement.rs`).
+- `wolf-storage`: single-file roundtrip, reopen persistence, read-only `QueryStore`,
+  the 1M-point write-path budget (`tests/store.rs`).
+- `wolf-host`: session mapping + writer over an in-memory store (`tests/pipeline.rs`),
+  sampler behaviour (`tests/sampler.rs`), decoder golden tests (`tests/decoder.rs`).
 - Full gate green: `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`.

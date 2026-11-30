@@ -33,7 +33,7 @@ Phased plan. Each task is sized to be implemented in one focused session (human 
 | ✅ P1-4 | `wolf-dotnet`: decode GCStart, GCEnd, GCHeapStats, suspend/restart events; produce `dotnet.gc` events with pause; gen0 per-second aggregation | Event counts and gen sizes match `dotnet-trace` + PerfView for the same run (± rounding) |
 | ✅ P1-5 | `wolf-dotnet`: EventCounters (`System.Runtime`) → timer series per catalogue | Values match `dotnet-counters` within tolerance |
 | ✅ P1-6 | `wolf-process`: OS memory metrics (Linux `/proc` + cgroup; Windows `GetProcessMemoryInfo`) | Values match `top`/`ps` / Task Manager |
-| ✅ P1-7 | `wolf-storage`: storage trait; DuckDB impl for points, events, targets; batch inserts; range queries; retention job (downsample 1 s → 1 min; see `architecture.md` §4.1) | Insert 1M points < few seconds; range query tests; retention test |
+| ✅ P1-7 | `wolf-storage`: storage trait; DuckDB impl for points, events, targets; batch inserts; range queries | Insert 1M points < few seconds; range query tests |
 | P1-8 | `wolf-host`: run collectors per target, route to storage, self-telemetry, graceful detach | Runs for 1 h against `SteadyAllocator` with stable memory and no drops |
 | ✅ P1-9 | `wolf watch <pid>`: terminal view (table or simple TUI chart) of gen sizes, heap total, process memory, GC events | Developer can watch `LeakyOrderService` grow live |
 
@@ -82,7 +82,7 @@ Phased plan. Each task is sized to be implemented in one focused session (human 
 
 ## Phase 5 — Later
 
-- **Durable spool** (WAL) between sources and pipelines: per-shard segment files with acknowledgement after the sink flushes, so a stalled or crashed writer never drops telemetry; tiered load shedding under a full spool (drop gen0 summaries and counters first, lifecycle events last).
+- **Durable spool** (WAL) between sources and the writer: spool files with acknowledgement after the writer flushes, so a stalled or crashed writer never drops telemetry; tiered load shedding under a full spool (drop gen0 summaries and counters first, lifecycle events last).
 - **Vincent** deep mode (Rust cdylib, Profiling API): exact allocations, object lifetimes (MovedReferences2/SurvivingReferences2), GC handles, ms-level `GetGenerationBounds` polling.
 - Reverse diagnostic ports for containers/Kubernetes.
 - Postgres collector (same contract; memory via OS collector + Postgres views).

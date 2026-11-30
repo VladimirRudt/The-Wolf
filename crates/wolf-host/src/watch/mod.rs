@@ -2,15 +2,15 @@
 //! writes it (DuckDB allows one writer or many readers, never both), so the view lives
 //! inside the collector process:
 //!
-//! - [`Watch`] is the tap: every shard's store block — the graph's fan-in point — feeds
-//!   it each [`StoreOp`] it handles, so the view sees every target's points and events
-//!   without touching the store files.
+//! - [`Watch`] is the tap: the writer — the data path's fan-in point — feeds it each
+//!   [`StoreOp`] it handles, so the view sees every target's points and events without
+//!   touching the store file.
 //! - [`view`] renders the tapped state with ratatui: line charts, latest values, the GC
-//!   log, and a storage panel whose queries go back through the store blocks
-//!   ([`StoreOp::Query`]) — the blocks own the shard files, so they are the only safe
-//!   readers while the host runs.
-//! - [`picker`] is the setup screen shown when `watch` gets no pids: pick targets and
-//!   the shard count before the graph is built.
+//!   log, and a storage panel whose queries go back through the writer
+//!   ([`StoreOp::Query`]) — the writer owns the store file, so it is the only safe
+//!   reader while the host runs.
+//! - [`picker`] is the setup screen shown when `watch` gets no pids: pick targets before
+//!   the host starts.
 //!
 //! The tap is cheap and never grows: a map insert per registered series, two map writes
 //! per point, a capped ring for GC events, fixed-size histories for the charted series.
@@ -26,7 +26,7 @@ use std::time::Instant;
 
 use wolf_contract::{Event, SeriesId, TargetId, Timestamp};
 
-use crate::blocks::store::StoreOp;
+use crate::writer::StoreOp;
 
 /// Catalogue names the view reads (`docs/collector-dotnet.md` §4 and §5).
 pub(crate) const HEAP_SIZE: &str = "dotnet.gc.heap.size";
@@ -134,7 +134,7 @@ impl Watch {
         }
     }
 
-    /// Never show this target (registered anyway: it shares the store blocks).
+    /// Never show this target (registered anyway: it shares the writer).
     pub fn excluding(mut self, target: TargetId) -> Self {
         self.excluded.push(target);
         self
@@ -148,7 +148,7 @@ impl Watch {
         lock(&self.state)
     }
 
-    /// Called by a store block with every op it handles, on that block's thread.
+    /// Called by the writer with every op it handles, on the writer thread.
     pub fn tap(&self, op: &StoreOp) {
         match op {
             StoreOp::Register {

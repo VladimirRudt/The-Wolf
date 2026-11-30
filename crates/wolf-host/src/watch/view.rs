@@ -1,5 +1,5 @@
 //! The live view: ratatui charts and panels over the tapped [`Watch`] state, key handling,
-//! and the storage panel whose queries go through the store blocks ([`StoreOp::Query`]).
+//! and the storage panel whose queries go through the writer ([`StoreOp::Query`]).
 //!
 //! Keys: `Tab` cycles the focused target, `t`/`e`/`p` run storage queries (targets,
 //! events, points), `↑`/`↓` scroll the panel, `q`/`Esc` stop. Rendering is a full redraw
@@ -8,7 +8,7 @@
 use std::io::{self, Stdout};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Duration;
 
 use crossterm::event::{self, KeyCode, KeyEventKind};
@@ -25,8 +25,7 @@ use super::{
     ALLOC_RATE, COMMITTED, FRAGMENTATION, GENERATIONS, HEAP_SIZE, HEAP_TOTAL, HISTORY, PRIVATE,
     RSS, THREADS, TIME_IN_GC, TargetState, Watch, bytes, clock, uptime,
 };
-use crate::blocks::store::{Query, QueryOp, QueryOutcome, QueryReply, StoreOp};
-use crate::dataflow::Target;
+use crate::writer::{Query, QueryOp, QueryOutcome, QueryReply, StoreOp};
 
 const MIB: f64 = 1024.0 * 1024.0;
 /// How far back the storage panel's point/event queries reach.
@@ -118,7 +117,7 @@ impl ViewState {
     pub(crate) fn handle_input(
         &mut self,
         watch: &Watch,
-        store_inputs: &[Target<StoreOp>],
+        store_input: &SyncSender<StoreOp>,
         shutdown: &Arc<AtomicBool>,
     ) {
         while event::poll(Duration::ZERO).unwrap_or(false) {
@@ -141,7 +140,7 @@ impl ViewState {
                 KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(10),
                 KeyCode::PageDown => self.scroll = self.scroll.saturating_add(10),
                 KeyCode::Char('t') => {
-                    self.start_query(QueryOp::Targets, "targets".to_owned(), store_inputs);
+                    self.start_query(QueryOp::Targets, "targets".to_owned(), store_input);
                 }
                 KeyCode::Char('e') => {
                     if let Some(target) = self.focused_target(watch) {
@@ -149,7 +148,7 @@ impl ViewState {
                             target: target.clone(),
                             range: last_hour(),
                         };
-                        self.start_query(op, format!("events of {target} (1 h)"), store_inputs);
+                        self.start_query(op, format!("events of {target} (1 h)"), store_input);
                     }
                 }
                 KeyCode::Char('p') => {
@@ -168,7 +167,7 @@ impl ViewState {
                         self.start_query(
                             op,
                             format!("points {HEAP_TOTAL} of {target} (1 h)"),
-                            store_inputs,
+                            store_input,
                         );
                     }
                 }
@@ -181,19 +180,14 @@ impl ViewState {
         watch.lock().targets.get(self.focus).cloned()
     }
 
-    /// Posts one query to every shard's store block; the panel collects the replies.
-    fn start_query(&mut self, op: QueryOp, title: String, store_inputs: &[Target<StoreOp>]) {
+    /// Posts one query to the writer; the panel collects the reply.
+    fn start_query(&mut self, op: QueryOp, title: String, store_input: &SyncSender<StoreOp>) {
         let (tx, rx) = mpsc::channel();
-        let mut sent = 0;
-        for input in store_inputs {
-            let query = Query {
-                op: op.clone(),
-                reply: tx.clone(),
-            };
-            if input.post(StoreOp::Query(query)).is_ok() {
-                sent += 1;
-            }
-        }
+        let query = Query {
+            op: op.clone(),
+            reply: tx,
+        };
+        let sent = usize::from(store_input.send(StoreOp::Query(query)).is_ok());
         self.scroll = 0;
         self.panel = Panel {
             title,
@@ -238,7 +232,7 @@ impl Panel {
                 "  t — list targets".to_owned(),
                 "  e — events of the focused target (last hour)".to_owned(),
                 "  p — dotnet.heap.total points of the focused target (last hour)".to_owned(),
-                "queries run inside the store blocks; they see flushed batches only".to_owned(),
+                "queries run on the writer thread; they see flushed batches only".to_owned(),
             ],
         }
     }
@@ -250,7 +244,7 @@ fn last_hour() -> std::ops::Range<Timestamp> {
     Timestamp::from_nanos(end.as_nanos().saturating_sub(QUERY_RANGE_NS))..end
 }
 
-/// Collects shard replies; merges them into the panel's lines when all are in.
+/// Collects the writer's reply; renders it into the panel's lines when it is in.
 fn drain_panel(panel: &mut Panel) {
     let Some(rx) = &panel.rx else { return };
     while let Ok(outcome) = rx.try_recv() {
@@ -267,7 +261,7 @@ fn drain_panel(panel: &mut Panel) {
     panel.rx = None;
     let mut lines = finalize(&panel.op, &panel.results);
     for error in &panel.errors {
-        lines.push(cap(&format!("shard error: {error}")));
+        lines.push(cap(&format!("storage error: {error}")));
     }
     if lines.is_empty() {
         lines.push("(nothing stored yet)".to_owned());
@@ -275,7 +269,8 @@ fn drain_panel(panel: &mut Panel) {
     panel.lines = lines;
 }
 
-/// Merges every shard's reply into display lines.
+/// Merges the query's replies into display lines (one reply today; the merge keeps the
+/// panel agnostic of how many readers answered).
 fn finalize(op: &QueryOp, results: &[QueryReply]) -> Vec<String> {
     match op {
         QueryOp::Targets => {
@@ -666,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn targets_finalize_dedups_across_shards() {
+    fn targets_finalize_dedups_across_replies() {
         let info = |id: &str, ts| TargetInfo {
             id: id.parse().expect("target"),
             first_seen: Timestamp::from_nanos(ts),
