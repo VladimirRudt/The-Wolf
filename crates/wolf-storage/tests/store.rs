@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use wolf_contract::{Event, Point, SeriesDescriptor, SeriesId, TargetId, Timestamp, Unit};
-use wolf_storage::{QueryStore, STORAGE_FILE, Storage, Store};
+use wolf_storage::{ArtifactRow, QueryStore, STORAGE_FILE, Storage, Store};
 
 const BASE_NS: i64 = 1_760_843_645_000_000_000;
 
@@ -153,6 +153,58 @@ fn query_store_reads_the_file_read_only() {
             .expect("points")
             .is_empty()
     );
+}
+
+#[test]
+fn artifacts_roundtrip_and_survive_reopen() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let file = root.path().join(STORAGE_FILE);
+    let target = target(1);
+    let artifact = ArtifactRow {
+        path: "srv-a_4813_2026-10-19T03-14-05.briefcase".to_owned(),
+        kind: "briefcase".to_owned(),
+        target: target.clone(),
+        ts: ts(BASE_NS),
+        command_id: Some("c-42".to_owned()),
+        reason: "rule:gen2-growth".to_owned(),
+        size_bytes: 3_000_000,
+        objects: 103_044,
+        pause_ms: 36.6,
+    };
+    {
+        let mut store = Store::open(&file).expect("store");
+        store.register_target(target.clone(), ts(BASE_NS)).expect("target");
+        store.index_artifact(&artifact).expect("index");
+        store.index_artifact(&artifact).expect("re-index is a no-op");
+        let artifacts = store.artifacts().expect("artifacts");
+        assert_eq!(artifacts, vec![artifact.clone()]);
+    }
+    let store = Store::open(&file).expect("reopen");
+    assert_eq!(store.artifacts().expect("artifacts"), vec![artifact.clone()]);
+    let query = QueryStore::open(root.path()).expect("query store");
+    assert_eq!(query.artifacts().expect("artifacts"), vec![artifact]);
+}
+
+#[test]
+fn a_v1_store_migrates_to_v2() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let file = root.path().join(STORAGE_FILE);
+    {
+        // Simulate a v1 file: current schema, but marked v1 and without `artifacts`.
+        let mut store = Store::open(&file).expect("store");
+        store
+            .insert_events(&[event(&target(1), BASE_NS, "target.attached")])
+            .expect("event");
+        drop(store); // single writer: the raw connection needs the file to itself
+        let conn = duckdb::Connection::open(&file).expect("raw connection");
+        conn.execute_batch(
+            "DROP TABLE artifacts; UPDATE wolf_meta SET value = '1' WHERE key = 'schema_version';",
+        )
+        .expect("downgrade");
+    }
+    let store = Store::open(&file).expect("reopen migrates");
+    assert!(store.artifacts().expect("artifacts").is_empty());
+    assert_eq!(store.events(&target(1), ts(0)..ts(i64::MAX)).expect("events").len(), 1);
 }
 
 /// The P1-7 write-path budget: 1M points in a few seconds.

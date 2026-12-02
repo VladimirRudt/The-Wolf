@@ -4,12 +4,13 @@
 //! <pid>` — capture one heap dump and build its `.briefcase` (P2-1/P2-2). Thin:
 //! argument parsing and the final report; the logic is in the library.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use wolf_briefcase::{BuildInfo, briefcase_file_name, build_briefcase};
-use wolf_contract::Timestamp;
-use wolf_host::{HostConfig, run};
+use wolf_contract::{Command, CommandId, CommandStatus, Timestamp};
+use wolf_dotnet::COMMAND_HEAP_SNAPSHOT;
+use wolf_host::{HostConfig, SnapshotLimits, SnapshotManager, SnapshotReport, run};
+use wolf_storage::{STORAGE_FILE, Store, Storage};
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
@@ -81,11 +82,13 @@ fn main() -> ExitCode {
     }
 }
 
-/// `mrwolf snapshot [--out <dir>] <pid>`: capture one heap dump and build its
-/// `.briefcase` (P2-1 capture, P2-2 build). Needs a tokio driver for the IPC
-/// request/response parts, like the host's `wolf-runtime` thread.
+/// `mrwolf snapshot [--db <dir>] [--out <dir>] <pid>`: run one `heap_snapshot` command
+/// (P2-1/P2-2 capture and build, P2-4 limits and reporting). With `--db`, the snapshot
+/// events and the artifact-index row land in that store. Needs a tokio driver for the
+/// IPC request/response parts, like the host's `wolf-runtime` thread.
 fn snapshot(mut args: std::iter::Peekable<std::iter::Skip<std::env::Args>>) -> ExitCode {
     let mut out_dir = std::env::temp_dir();
+    let mut db_dir: Option<PathBuf> = None;
     let mut pid = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -94,6 +97,12 @@ fn snapshot(mut args: std::iter::Peekable<std::iter::Skip<std::env::Args>>) -> E
                     return usage();
                 };
                 out_dir = PathBuf::from(path);
+            }
+            "--db" => {
+                let Some(path) = args.next() else {
+                    return usage();
+                };
+                db_dir = Some(PathBuf::from(path));
             }
             _ => match arg.parse::<u32>() {
                 Ok(value) => pid = Some(value),
@@ -123,74 +132,77 @@ fn snapshot(mut args: std::iter::Peekable<std::iter::Skip<std::env::Args>>) -> E
         .spawn(move || runtime.block_on(std::future::pending::<()>()))
         .expect("wolf-runtime");
 
-    let host = wolf_host::host_name();
-    let captured_ns = Timestamp::now().as_nanos();
-    let outcome = match wolf_host::capture_heap_dump(pid, &out_dir, &handle) {
-        Ok(outcome) => outcome,
+    let target = match wolf_host::target_id(pid) {
+        Ok(target) => target,
         Err(error) => {
             eprintln!("mrwolf: {error}");
             return ExitCode::FAILURE;
         }
     };
-    println!(
-        "mrwolf: snapshot of {pid}: {} objects, {} edges, {} types, {} roots; \
-         GC #{} paused the app {:.1} ms",
-        outcome.nodes,
-        outcome.edges,
-        outcome.types,
-        outcome.roots,
-        outcome.gc_number,
-        outcome.pause_ns as f64 / 1e6,
-    );
-    if outcome.unreadable > 0 {
-        println!("mrwolf: {} dump events were unreadable", outcome.unreadable);
+    let command = Command {
+        command_id: CommandId(format!("cli-{}", Timestamp::now().as_nanos())),
+        target,
+        name: COMMAND_HEAP_SNAPSHOT.to_owned(),
+        reason: "cli snapshot".to_owned(),
+        params: Default::default(),
+    };
+
+    let mut manager = SnapshotManager::new(SnapshotLimits::default());
+    let report = manager.execute(&command, pid, &out_dir, &handle);
+
+    match report.result.status {
+        CommandStatus::Done => {
+            let artifact = report.artifact.as_ref().expect("done carries the row");
+            println!(
+                "mrwolf: snapshot of {pid}: {} objects, GC pause {:.1} ms",
+                artifact.objects, artifact.pause_ms,
+            );
+            println!(
+                "mrwolf: briefcase {} ({:.1} MB)",
+                out_dir.join(&artifact.path).display(),
+                artifact.size_bytes as f64 / 1e6,
+            );
+        }
+        CommandStatus::Rejected | CommandStatus::Failed => {
+            let status = match report.result.status {
+                CommandStatus::Rejected => "rejected",
+                _ => "failed",
+            };
+            eprintln!(
+                "mrwolf: snapshot {status}: {}",
+                report.result.message.as_deref().unwrap_or("no reason given")
+            );
+        }
     }
 
-    let target_id = match wolf_host::target_id(pid) {
-        Ok(id) => id.to_string(),
-        Err(_) => format!("pid:{pid}@{host}"), // the process may already be gone
-    };
-    let info = BuildInfo {
-        target_id,
-        pid,
-        host: host.clone(),
-        captured_ns,
-        gc_number: outcome.gc_number,
-        pause_ns: outcome.pause_ns,
-        runtime_version: None, // not collected yet (P2-4 metadata plumbing)
-        reason: "cli snapshot".into(),
-        command_id: None,
-        collector_version: env!("CARGO_PKG_VERSION").to_owned(),
-    };
-    let briefcase_path = out_dir.join(briefcase_file_name(&host, pid, captured_ns));
-    match build_briefcase(&outcome.spool_path, &briefcase_path, &info) {
-        Ok(stats) => {
-            // The spool was the build's raw material; the briefcase replaces it.
-            let _ = std::fs::remove_file(&outcome.spool_path);
-            println!(
-                "mrwolf: briefcase {} ({:.1} MB): {} objects, {} edges, {} roots",
-                briefcase_path.display(),
-                stats.bytes as f64 / 1e6,
-                stats.objects,
-                stats.edges,
-                stats.roots,
-            );
-            if stats.dropped_edges > 0 || stats.dropped_roots > 0 || stats.unknown_type_objects > 0
-            {
-                println!(
-                    "mrwolf: build dropped {} edges and {} roots outside the heap; \
-                     {} objects have an unnamed type",
-                    stats.dropped_edges, stats.dropped_roots, stats.unknown_type_objects,
-                );
-            }
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            let _ = std::fs::remove_file(&outcome.spool_path);
-            eprintln!("mrwolf: briefcase build failed: {error}");
-            ExitCode::FAILURE
+    if let Some(db_dir) = db_dir {
+        // The store is single-writer: a host running on the same `--db` makes this fail.
+        match persist_snapshot_report(&db_dir, &report) {
+            Ok(()) => println!("mrwolf: events and artifact index updated in {}", db_dir.display()),
+            Err(error) => eprintln!("mrwolf: could not write to the store: {error}"),
         }
     }
+
+    match report.result.status {
+        CommandStatus::Done => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
+    }
+}
+
+/// Writes the snapshot's events and artifact-index row into the store under `db_dir`.
+fn persist_snapshot_report(db_dir: &Path, report: &SnapshotReport) -> Result<(), String> {
+    let mut store = Store::open(db_dir.join(STORAGE_FILE)).map_err(|e| e.to_string())?;
+    let target = report.events[0].target.clone();
+    store
+        .register_target(target, report.events[0].ts)
+        .map_err(|e| e.to_string())?;
+    store
+        .insert_events(&report.events)
+        .map_err(|e| e.to_string())?;
+    if let Some(artifact) = &report.artifact {
+        store.index_artifact(artifact).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn usage() -> ExitCode {
@@ -202,8 +214,8 @@ fn usage() -> ExitCode {
          \n\
          watch         collect and show a live terminal view (charts, GC log, storage\n\
          \x20             queries); without pids, pick targets interactively\n\
-         snapshot      capture one heap dump and build its .briefcase (default dir:\n\
-         \x20             temp)\n\
+         snapshot      take one heap snapshot and build its .briefcase (default dir:\n\
+         \x20             temp); with --db, also record events and the artifact index\n\
          --db <dir>    store directory; everything lands in storage.duckdb inside it\n\
          \x20             (default: wolf.db)\n\
          <pid>...      pids of .NET processes to watch; stop with ctrl-c",

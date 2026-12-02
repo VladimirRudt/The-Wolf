@@ -14,9 +14,9 @@ use duckdb::types::Value;
 use duckdb::{Connection, params_from_iter};
 use wolf_contract::{Event, Point, SeriesId, TargetId, Timestamp};
 
-use crate::duckdb::STORAGE_FILE;
+use crate::duckdb::{STORAGE_FILE, raw_artifact_row};
 use crate::store::parse_target;
-use crate::{Result, TargetInfo};
+use crate::{ArtifactRow, Result, TargetInfo};
 
 /// The catalog alias the store file is attached under.
 const STORAGE: &str = "storage";
@@ -119,6 +119,41 @@ impl QueryStore {
             });
         }
         Ok(events)
+    }
+
+    /// The artifact index, newest first. A store file from before schema v2 has no
+    /// `artifacts` table: empty, not an error.
+    pub fn artifacts(&self) -> Result<Vec<ArtifactRow>> {
+        if !self.has_table("artifacts")? {
+            return Ok(Vec::new());
+        }
+        let rows = self.query(
+            &format!(
+                "SELECT path, kind, target, ts_utc_ns, command_id, reason, size_bytes, objects, pause_ms
+                 FROM {STORAGE}.artifacts ORDER BY ts_utc_ns DESC"
+            ),
+            Vec::new(),
+            raw_artifact_row,
+        )?;
+        let mut artifacts = Vec::new();
+        for row in rows {
+            artifacts.push(row.try_into()?);
+        }
+        Ok(artifacts)
+    }
+
+    /// Whether the attached store has this table.
+    fn has_table(&self, table: &str) -> Result<bool> {
+        if !self.attached {
+            return Ok(false);
+        }
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM information_schema.tables
+             WHERE table_catalog = 'storage' AND table_name = ?",
+            params_from_iter([Value::from(table.to_owned())]),
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     /// Runs `sql` and maps every row; an unattached store answers empty, not an error.

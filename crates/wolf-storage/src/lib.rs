@@ -23,4 +23,4 @@ mod store;
 pub use duckdb::{STORAGE_FILE, Store};
 pub use error::{Error, Result};
 pub use query::QueryStore;
-pub use store::{Config, Storage, TargetInfo};
+pub use store::{ArtifactRow, Config, Storage, TargetInfo};

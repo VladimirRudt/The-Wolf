@@ -21,5 +21,5 @@ mod linux;
 #[cfg(windows)]
 mod windows;
 
-pub use sample::{ProcessSample, process_start_time, sample, thread_count};
+pub use sample::{ProcessSample, free_space_bytes, process_start_time, sample, thread_count};
 pub use series::ProcessSeries;

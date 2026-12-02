@@ -27,6 +27,15 @@ pub const HEAP_DUMP_KEYWORDS: u64 = GC_HEAP_SNAPSHOT_KEYWORDS | GENERATION_RANGE
 /// events carry complete names (`EventPipeDotNetHeapDumper`).
 pub const TYPE_FLUSH_PROVIDER: &str = "Microsoft-DotNETCore-SampleProfiler";
 
+/// The command the .NET collector accepts for a heap snapshot (`collector-dotnet.md` §6).
+pub const COMMAND_HEAP_SNAPSHOT: &str = "heap_snapshot";
+/// The artifact kind a heap snapshot produces (`collector-dotnet.md` §6.4).
+pub const ARTIFACT_KIND_BRIEFCASE: &str = "briefcase";
+/// Snapshot lifecycle event kinds (`collector-dotnet.md` §4).
+pub const EVENT_SNAPSHOT_STARTED: &str = "dotnet.snapshot.started";
+pub const EVENT_SNAPSHOT_FINISHED: &str = "dotnet.snapshot.finished";
+pub const EVENT_SNAPSHOT_FAILED: &str = "dotnet.snapshot.failed";
+
 /// One decoded dump event. Bulk rows are decoded into vectors: a dump is a bounded
 /// burst on its own thread, not the telemetry hot path.
 #[derive(Debug, Clone, PartialEq)]

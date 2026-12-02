@@ -51,7 +51,10 @@ pub use producers::session::{
 };
 pub use producers::{SessionStats, SessionStatsSnapshot};
 pub use sampler::{ProcessIn, ProcessTarget, Sampler};
-pub use snapshot::{SnapshotOutcome, capture_heap_dump};
+pub use snapshot::{
+    CaptureSummary, SnapshotLimits, SnapshotManager, SnapshotOutcome, SnapshotReport,
+    capture_heap_dump,
+};
 pub use stats::{HostStats, HostStatsSnapshot};
 pub use telemetry::SelfTelemetry;
 pub use watch::{PickerResult, Watch, pick_targets};

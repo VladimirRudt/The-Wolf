@@ -94,6 +94,8 @@ pub struct BuildStats {
     pub dropped_roots: u64,
     /// Objects whose type id no `BulkType` event named; they get a placeholder type.
     pub unknown_type_objects: u64,
+    /// Sum of shallow sizes — the heap size the snapshot saw.
+    pub heap_bytes: u64,
     /// Final file size in bytes.
     pub bytes: u64,
 }
@@ -197,7 +199,9 @@ fn assemble(raw: &Raw, info: &BuildInfo) -> Built {
     let mut obj_address: Vec<u64> = Vec::with_capacity(n);
     let mut size_overflow: Vec<(u32, u64)> = Vec::new();
     let mut unknown_type_objects = 0u64;
+    let mut heap_bytes = 0u64;
     for node in &nodes {
+        heap_bytes += node.size;
         obj_address.push(node.address);
         let type_ix = match type_index.get(&node.type_id) {
             Some(&ix) => ix,
@@ -333,6 +337,7 @@ fn assemble(raw: &Raw, info: &BuildInfo) -> Built {
         dropped_edges,
         dropped_roots,
         unknown_type_objects,
+        heap_bytes,
         bytes: 0, // set below
     };
 

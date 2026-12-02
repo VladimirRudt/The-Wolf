@@ -15,6 +15,25 @@ pub struct TargetInfo {
     pub first_seen: Timestamp,
 }
 
+/// One row of the artifact index (`docs/architecture.md` §4, `collector-dotnet.md`
+/// §6.4): where an artifact file lives and what its capture measured. The file itself
+/// is self-contained; this index exists so tools can list and filter artifacts without
+/// opening them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArtifactRow {
+    /// File name, relative to the artifact store (the artifact directory).
+    pub path: String,
+    /// Artifact kind, defined by the collector (e.g. `briefcase`).
+    pub kind: String,
+    pub target: TargetId,
+    pub ts: Timestamp,
+    pub command_id: Option<String>,
+    pub reason: String,
+    pub size_bytes: u64,
+    pub objects: u64,
+    pub pause_ms: f64,
+}
+
 /// How much of the host machine the embedded engine may use. DuckDB's own defaults are
 /// one thread per core and ~80% of RAM — right for an analytics workstation, wrong for a
 /// collector that must not disturb the processes it watches. The defaults are small on
@@ -64,6 +83,13 @@ pub trait Storage: Send {
 
     /// Events of one target with `range.start <= ts < range.end`, time-ordered.
     fn events(&self, target: &TargetId, range: Range<Timestamp>) -> Result<Vec<Event>>;
+
+    /// Indexes one artifact file. Idempotent on `path`: re-indexing the same file is a
+    /// no-op.
+    fn index_artifact(&mut self, artifact: &ArtifactRow) -> Result<()>;
+
+    /// The artifact index, newest first.
+    fn artifacts(&self) -> Result<Vec<ArtifactRow>>;
 }
 
 /// Parses a stored target id; a corrupt row fails the query instead of being silently

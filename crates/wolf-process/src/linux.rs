@@ -69,3 +69,19 @@ fn read_limit(file: &Path) -> io::Result<Option<u64>> {
 fn invalid_data(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("unreadable {what}"))
 }
+
+pub(crate) fn free_space_bytes(path: &Path) -> io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| invalid_data("path with an interior NUL"))?;
+    // SAFETY: `c_path` is a valid NUL-terminated string; `stat` is a valid out-param.
+    let stat = unsafe {
+        let mut stat: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c_path.as_ptr(), &mut stat) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        stat
+    };
+    // f_bavail: blocks available to unprivileged users, like `df` reports.
+    Ok(u64::from(stat.f_bavail) * stat.f_frsize)
+}

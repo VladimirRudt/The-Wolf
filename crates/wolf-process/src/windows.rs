@@ -4,6 +4,7 @@
 
 use std::io;
 use std::mem::{size_of, zeroed};
+use std::path::Path;
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -15,6 +16,7 @@ use windows_sys::Win32::System::ProcessStatus::{
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
 use crate::sample::ProcessSample;
 
@@ -127,6 +129,20 @@ pub(crate) fn process_start_time(pid: u32) -> io::Result<u64> {
     let intervals = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
     const EPOCH_DIFF_SECS: u64 = 11_644_473_600; // 1601 → 1970
     Ok(intervals / 10_000_000 - EPOCH_DIFF_SECS)
+}
+
+pub(crate) fn free_space_bytes(path: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free: u64 = 0;
+    // SAFETY: `wide` is null-terminated and outlives the call; `free` is a valid out-param.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut free as *mut u64 as *mut _, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(free)
 }
 
 #[cfg(test)]

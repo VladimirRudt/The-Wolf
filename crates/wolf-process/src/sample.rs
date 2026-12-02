@@ -3,6 +3,7 @@
 //! (`docs/architecture.md` §3.1).
 
 use std::io;
+use std::path::Path;
 
 /// What the OS reports for a process at one instant. Byte fields are exact; `limit` is
 /// `None` when the process runs without a memory limit (no cgroup v2 limit, or Windows
@@ -45,6 +46,12 @@ pub fn thread_count(pid: u32) -> io::Result<u32> {
 /// The process start time in Unix seconds (target id component, `architecture.md` §3.1).
 pub fn process_start_time(pid: u32) -> io::Result<u64> {
     imp::process_start_time(pid)
+}
+
+/// Free bytes on the volume holding `path` (the snapshot disk-space safety check,
+/// `collector-dotnet.md` §6.1). Counts bytes available to this user, like `df`.
+pub fn free_space_bytes(path: &Path) -> io::Result<u64> {
+    imp::free_space_bytes(path)
 }
 
 #[cfg(target_os = "linux")]

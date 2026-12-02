@@ -19,7 +19,7 @@ use duckdb::{Connection, params};
 use wolf_contract::{Event, Point, SeriesDescriptor, SeriesId, TargetId, Timestamp, Unit};
 
 use crate::store::parse_target;
-use crate::{Error, Result, Storage, TargetInfo};
+use crate::{ArtifactRow, Error, Result, Storage, TargetInfo};
 
 /// Scratch capacity beyond this is handed back to the allocator after a batch: one rogue
 /// payload (a huge `data` document) must not pin its allocation for the life of the store.
@@ -74,8 +74,10 @@ fn unit_text(unit: &Unit) -> Result<String> {
 pub const STORAGE_FILE: &str = "storage.duckdb";
 
 /// Version of the on-disk layout, recorded in `wolf_meta` (D9): a file written by a
-/// newer build is rejected on open.
-const SCHEMA_VERSION: u32 = 1;
+/// newer build is rejected on open; older versions migrate (see `check_schema_version`).
+///
+/// v2: added the `artifacts` index table.
+const SCHEMA_VERSION: u32 = 2;
 
 /// The whole schema. Constraints live only where they are cheap: `series.target`
 /// references `targets.id`. The append-hot `points` and `events` tables stay keyless —
@@ -106,6 +108,17 @@ CREATE TABLE IF NOT EXISTS events (
     target    VARCHAR NOT NULL,
     kind      VARCHAR NOT NULL,
     data      VARCHAR NOT NULL
+);
+CREATE TABLE IF NOT EXISTS artifacts (
+    path       VARCHAR PRIMARY KEY,
+    kind       VARCHAR NOT NULL,
+    target     VARCHAR NOT NULL,
+    ts_utc_ns  BIGINT  NOT NULL,
+    command_id VARCHAR,
+    reason     VARCHAR NOT NULL,
+    size_bytes BIGINT  NOT NULL,
+    objects    BIGINT  NOT NULL,
+    pause_ms   DOUBLE  NOT NULL
 );
 ";
 
@@ -304,6 +317,87 @@ impl Storage for Store {
         }
         Ok(events)
     }
+
+    fn index_artifact(&mut self, artifact: &ArtifactRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO artifacts
+             (path, kind, target, ts_utc_ns, command_id, reason, size_bytes, objects, pause_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            params![
+                artifact.path,
+                artifact.kind,
+                artifact.target.to_string(),
+                artifact.ts.as_nanos(),
+                artifact.command_id,
+                artifact.reason,
+                artifact.size_bytes as i64,
+                artifact.objects as i64,
+                artifact.pause_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn artifacts(&self) -> Result<Vec<ArtifactRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, kind, target, ts_utc_ns, command_id, reason, size_bytes, objects, pause_ms
+             FROM artifacts ORDER BY ts_utc_ns DESC",
+        )?;
+        let rows = stmt.query_map([], raw_artifact_row)?;
+        let mut artifacts = Vec::new();
+        for row in rows {
+            artifacts.push(row?.try_into()?);
+        }
+        Ok(artifacts)
+    }
+}
+
+/// The `artifacts` table row as stored; the target id parses outside the row mapper so a
+/// corrupt row fails the query with a contract error, not a duckdb conversion error.
+pub(crate) type RawArtifactRow = (
+    String,
+    String,
+    String,
+    i64,
+    Option<String>,
+    String,
+    i64,
+    i64,
+    f64,
+);
+
+pub(crate) fn raw_artifact_row(row: &duckdb::Row<'_>) -> duckdb::Result<RawArtifactRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    ))
+}
+
+impl TryFrom<RawArtifactRow> for ArtifactRow {
+    type Error = Error;
+
+    fn try_from(
+        (path, kind, target, ts, command_id, reason, size_bytes, objects, pause_ms): RawArtifactRow,
+    ) -> Result<Self> {
+        Ok(Self {
+            path,
+            kind,
+            target: parse_target(&target)?,
+            ts: Timestamp::from_nanos(ts),
+            command_id,
+            reason,
+            size_bytes: size_bytes as u64,
+            objects: objects as u64,
+            pause_ms,
+        })
+    }
 }
 
 fn check_schema_version(conn: &Connection) -> Result<()> {
@@ -323,7 +417,13 @@ fn check_schema_version(conn: &Connection) -> Result<()> {
                 return Err(Error::SchemaTooNew(version, SCHEMA_VERSION));
             }
             if version < SCHEMA_VERSION {
-                return Err(Error::SchemaTooOld(version, SCHEMA_VERSION));
+                // v1 → v2: the `artifacts` table is created by DDL above (IF NOT
+                // EXISTS); nothing else changed. Migrations that need data work get
+                // their own step here as versions accumulate.
+                conn.execute(
+                    "UPDATE wolf_meta SET value = ? WHERE key = 'schema_version'",
+                    params![SCHEMA_VERSION.to_string()],
+                )?;
             }
             Ok(())
         }
