@@ -1,21 +1,37 @@
 //! `mrwolf [--db DIR] <pid>...` — attach to running .NET processes and collect until
 //! ctrl-c. `mrwolf watch [--db DIR] [pid]...` — the same, with a live terminal view
 //! (P1-9); without pids it first shows a target picker. `mrwolf snapshot [--out DIR]
-//! <pid>` — capture one heap dump and build its `.briefcase` (P2-1/P2-2). Thin:
-//! argument parsing and the final report; the logic is in the library.
+//! <pid>` — capture one heap dump and build its `.briefcase` (P2-1/P2-2). `mrwolf
+//! analyze/open/diff/path <file.briefcase>...` — snapshot analysis (P2-5..P2-9). Thin:
+//! argument parsing and the final report; the logic is in the libraries.
+
+mod analysis_cli;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use analysis_cli::Args;
 use wolf_contract::{Command, CommandId, CommandStatus, Timestamp};
 use wolf_dotnet::COMMAND_HEAP_SNAPSHOT;
 use wolf_host::{HostConfig, SnapshotLimits, SnapshotManager, SnapshotReport, run};
-use wolf_storage::{STORAGE_FILE, Store, Storage};
+use wolf_storage::{STORAGE_FILE, Storage, Store};
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
     if args.next_if_eq("snapshot").is_some() {
         return snapshot(args);
+    }
+    if args.next_if_eq("analyze").is_some() {
+        return analysis_cli::analyze(args);
+    }
+    if args.next_if_eq("open").is_some() {
+        return analysis_cli::open(args);
+    }
+    if args.next_if_eq("diff").is_some() {
+        return analysis_cli::diff(args);
+    }
+    if args.next_if_eq("path").is_some() {
+        return analysis_cli::path(args);
     }
     let mut config = HostConfig::default();
     let mut watch = false;
@@ -86,7 +102,7 @@ fn main() -> ExitCode {
 /// (P2-1/P2-2 capture and build, P2-4 limits and reporting). With `--db`, the snapshot
 /// events and the artifact-index row land in that store. Needs a tokio driver for the
 /// IPC request/response parts, like the host's `wolf-runtime` thread.
-fn snapshot(mut args: std::iter::Peekable<std::iter::Skip<std::env::Args>>) -> ExitCode {
+fn snapshot(mut args: Args) -> ExitCode {
     let mut out_dir = std::env::temp_dir();
     let mut db_dir: Option<PathBuf> = None;
     let mut pid = None;
@@ -170,7 +186,11 @@ fn snapshot(mut args: std::iter::Peekable<std::iter::Skip<std::env::Args>>) -> E
             };
             eprintln!(
                 "mrwolf: snapshot {status}: {}",
-                report.result.message.as_deref().unwrap_or("no reason given")
+                report
+                    .result
+                    .message
+                    .as_deref()
+                    .unwrap_or("no reason given")
             );
         }
     }
@@ -178,7 +198,10 @@ fn snapshot(mut args: std::iter::Peekable<std::iter::Skip<std::env::Args>>) -> E
     if let Some(db_dir) = db_dir {
         // The store is single-writer: a host running on the same `--db` makes this fail.
         match persist_snapshot_report(&db_dir, &report) {
-            Ok(()) => println!("mrwolf: events and artifact index updated in {}", db_dir.display()),
+            Ok(()) => println!(
+                "mrwolf: events and artifact index updated in {}",
+                db_dir.display()
+            ),
             Err(error) => eprintln!("mrwolf: could not write to the store: {error}"),
         }
     }
@@ -210,12 +233,22 @@ fn usage() -> ExitCode {
         "mrwolf {} — attach to running .NET processes and store their telemetry\n\
          usage: mrwolf [--db <dir>] <pid>...\n\
          \x20       mrwolf watch [--db <dir>] [pid]...\n\
-         \x20       mrwolf snapshot [--out <dir>] <pid>\n\
+         \x20       mrwolf snapshot [--out <dir>] [--db <dir>] <pid>\n\
+         \x20       mrwolf analyze [--db <dir>] <file.briefcase>\n\
+         \x20       mrwolf open <file.briefcase> [--top N]\n\
+         \x20       mrwolf diff <a.briefcase> <b.briefcase> [--top N]\n\
+         \x20       mrwolf path <file.briefcase> <type>\n\
          \n\
          watch         collect and show a live terminal view (charts, GC log, storage\n\
          \x20             queries); without pids, pick targets interactively\n\
          snapshot      take one heap snapshot and build its .briefcase (default dir:\n\
          \x20             temp); with --db, also record events and the artifact index\n\
+         analyze       compute dominators, retained sizes and path-to-root parents;\n\
+         \x20             writes <file>.briefcase.analysis (with --db, records the\n\
+         \x20             per-type stats table)\n\
+         open          snapshot summary, top types, top dominators\n\
+         diff          type growth between two snapshots\n\
+         path          the reference chain keeping a type alive (needs `analyze`)\n\
          --db <dir>    store directory; everything lands in storage.duckdb inside it\n\
          \x20             (default: wolf.db)\n\
          <pid>...      pids of .NET processes to watch; stop with ctrl-c",

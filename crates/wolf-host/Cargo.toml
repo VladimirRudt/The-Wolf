@@ -14,6 +14,7 @@ ratatui = "0.29.0"
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "signal", "sync", "time"] }
+wolf-analysis.workspace = true
 wolf-briefcase.workspace = true
 wolf-contract.workspace = true
 wolf-dotnet.workspace = true

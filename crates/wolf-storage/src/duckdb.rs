@@ -19,7 +19,7 @@ use duckdb::{Connection, params};
 use wolf_contract::{Event, Point, SeriesDescriptor, SeriesId, TargetId, Timestamp, Unit};
 
 use crate::store::parse_target;
-use crate::{ArtifactRow, Error, Result, Storage, TargetInfo};
+use crate::{ArtifactRow, Error, Result, SnapshotTypeRow, Storage, TargetInfo};
 
 /// Scratch capacity beyond this is handed back to the allocator after a batch: one rogue
 /// payload (a huge `data` document) must not pin its allocation for the life of the store.
@@ -77,7 +77,8 @@ pub const STORAGE_FILE: &str = "storage.duckdb";
 /// newer build is rejected on open; older versions migrate (see `check_schema_version`).
 ///
 /// v2: added the `artifacts` index table.
-const SCHEMA_VERSION: u32 = 2;
+/// v3: added the `snapshot_types` analysis table (P2-5).
+const SCHEMA_VERSION: u32 = 3;
 
 /// The whole schema. Constraints live only where they are cheap: `series.target`
 /// references `targets.id`. The append-hot `points` and `events` tables stay keyless —
@@ -119,6 +120,14 @@ CREATE TABLE IF NOT EXISTS artifacts (
     size_bytes BIGINT  NOT NULL,
     objects    BIGINT  NOT NULL,
     pause_ms   DOUBLE  NOT NULL
+);
+CREATE TABLE IF NOT EXISTS snapshot_types (
+    artifact       VARCHAR NOT NULL,
+    type_name      VARCHAR NOT NULL,
+    objects        BIGINT  NOT NULL,
+    shallow_bytes  BIGINT  NOT NULL,
+    retained_bytes BIGINT,
+    PRIMARY KEY (artifact, type_name)
 );
 ";
 
@@ -350,6 +359,55 @@ impl Storage for Store {
         }
         Ok(artifacts)
     }
+
+    fn insert_snapshot_types(&mut self, rows: &[SnapshotTypeRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = self.conn.prepare(
+            "INSERT OR REPLACE INTO snapshot_types
+             (artifact, type_name, objects, shallow_bytes, retained_bytes)
+             VALUES (?, ?, ?, ?, ?)",
+        )?;
+        for row in rows {
+            stmt.execute(params![
+                row.artifact,
+                row.type_name,
+                row.objects as i64,
+                row.shallow_bytes as i64,
+                row.retained_bytes.map(|bytes| bytes as i64),
+            ])?;
+        }
+        Ok(())
+    }
+
+    fn snapshot_types(&self, artifact: &str) -> Result<Vec<SnapshotTypeRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT artifact, type_name, objects, shallow_bytes, retained_bytes
+             FROM snapshot_types WHERE artifact = ? ORDER BY type_name",
+        )?;
+        let rows = stmt.query_map(params![artifact], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (artifact, type_name, objects, shallow_bytes, retained_bytes) = row?;
+            out.push(SnapshotTypeRow {
+                artifact,
+                type_name,
+                objects: objects as u64,
+                shallow_bytes: shallow_bytes as u64,
+                retained_bytes: retained_bytes.map(|bytes| bytes as u64),
+            });
+        }
+        Ok(out)
+    }
 }
 
 /// The `artifacts` table row as stored; the target id parses outside the row mapper so a
@@ -417,9 +475,10 @@ fn check_schema_version(conn: &Connection) -> Result<()> {
                 return Err(Error::SchemaTooNew(version, SCHEMA_VERSION));
             }
             if version < SCHEMA_VERSION {
-                // v1 → v2: the `artifacts` table is created by DDL above (IF NOT
-                // EXISTS); nothing else changed. Migrations that need data work get
-                // their own step here as versions accumulate.
+                // v1 → v3, v2 → v3: the `artifacts` and `snapshot_types` tables are
+                // created by the DDL above (IF NOT EXISTS); nothing else changed.
+                // Migrations that need data work get their own step here as versions
+                // accumulate.
                 conn.execute(
                     "UPDATE wolf_meta SET value = ? WHERE key = 'schema_version'",
                     params![SCHEMA_VERSION.to_string()],

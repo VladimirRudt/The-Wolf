@@ -46,12 +46,12 @@ Phased plan. Each task is sized to be implemented in one focused session (human 
 | ✅ P2-1 | `wolf-dotnet`: heap-dump session (replicate `dotnet-gcdump` config); spool GCBulk* events to temp file | Capture completes on sample apps; session closed; telemetry session unaffected |
 | ✅ P2-2 | `wolf-briefcase`: writer (two-pass build, atomic rename, checksum) | Briefcase per-type object counts match `dotnet-gcdump report` for the same moment (± a few %) |
 | ✅ P2-3 | `wolf-briefcase`: mmap reader with validation; fuzz test the validator | Corrupted files rejected without panics (fuzz run) |
-| P2-4 | Safety limits for `heap_snapshot` (interval, concurrency, disk space) + snapshot events + artifact index in storage | Limit tests; rejected commands return reasons |
-| P2-5 | Analysis: per-type stats (count, shallow) → DuckDB tables | Matches P2-2 counts |
-| P2-6 | Analysis: dominators (start with Cooper–Harvey–Kennedy; Lengauer–Tarjan later) + retained size → sidecar | Verified on small hand-built graphs; runs on a 5M-object heap in reasonable time |
-| P2-7 | Analysis: path to root (BFS from virtual root, parents sidecar) | Returns static event chain in `LeakyOrderService` |
-| P2-8 | Analysis: diff of two snapshots by type name (count, shallow, retained deltas) | `OrderView` top growth in reference scenario |
-| P2-9 | CLI: `wolf snapshot <pid>`, `wolf open <file>` (top types, top dominators), `wolf diff <a> <b>`, `wolf path <file> <type>` | Reference scenario diagnosable from CLI alone |
+| ✅ P2-4 | Safety limits for `heap_snapshot` (interval, concurrency, disk space) + snapshot events + artifact index in storage | Limit tests; rejected commands return reasons |
+| ✅ P2-5 | Analysis: per-type stats (count, shallow) → DuckDB tables | Matches P2-2 counts |
+| ✅ P2-6 | Analysis: dominators (start with Cooper–Harvey–Kennedy; Lengauer–Tarjan later) + retained size → sidecar | Verified on small hand-built graphs; runs on a 5M-object heap in reasonable time |
+| ✅ P2-7 | Analysis: path to root (BFS from virtual root, parents sidecar) | Returns static event chain in `LeakyOrderService` |
+| ✅ P2-8 | Analysis: diff of two snapshots by type name (count, shallow, retained deltas) | `OrderView` top growth in reference scenario |
+| ✅ P2-9 | CLI: `wolf snapshot <pid>`, `wolf open <file>` (top types, top dominators), `wolf diff <a> <b>`, `wolf path <file> <type>` | Reference scenario diagnosable from CLI alone |
 
 **Milestone 2:** manual leak investigation end to end from the CLI.
 

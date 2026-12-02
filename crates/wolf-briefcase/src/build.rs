@@ -23,11 +23,11 @@ use crate::spool::{
 pub const MAGIC: &[u8; 8] = b"BRIEFCSE";
 pub const VERSION: u32 = 1;
 
-const HEADER_LEN: usize = 56; // magic + version + flags + 5 counts
-const SECTION_ENTRY_LEN: usize = 24; // kind + elem_size + offset + length
-const ALIGN: u64 = 8;
+/// Header `flags` bit 0: the file is an analysis sidecar (`briefcase-format.md` §5),
+/// not a heap snapshot. Sections 100+ instead of 1..=12.
+pub const FLAG_ANALYSIS: u32 = 0x1;
 
-// Section kinds, `briefcase-format.md` §2.3.
+// Section kinds, `briefcase-format.md` §2.3 (the snapshot) and §5 (the sidecar).
 pub const SECTION_METADATA: u32 = 1;
 pub const SECTION_STRING_BYTES: u32 = 2;
 pub const SECTION_STRING_OFFSETS: u32 = 3;
@@ -40,6 +40,69 @@ pub const SECTION_EDGE_OFFSETS: u32 = 9;
 pub const SECTION_EDGE_TARGETS: u32 = 10;
 pub const SECTION_ROOTS: u32 = 11;
 pub const SECTION_SIZE_OVERFLOW: u32 = 12;
+pub const SECTION_IDOM: u32 = 100;
+pub const SECTION_RETAINED_SIZE: u32 = 101;
+pub const SECTION_REV_EDGE_OFFSETS: u32 = 102;
+pub const SECTION_REV_EDGE_TARGETS: u32 = 103;
+pub const SECTION_BFS_PARENT: u32 = 104;
+
+/// The header counts a container carries. A sidecar mirrors its snapshot's object and
+/// edge counts so readers can validate lengths; `roots`/`types` stay 0 there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContainerCounts {
+    pub objects: u64,
+    pub edges: u64,
+    pub roots: u64,
+    pub types: u64,
+}
+
+const HEADER_LEN: usize = 56; // magic + version + flags + 5 counts
+const SECTION_ENTRY_LEN: usize = 24; // kind + elem_size + offset + length
+const ALIGN: u64 = 8;
+
+/// Writes one container: header, section table, 8-aligned payloads, checksum, then
+/// `<out>.tmp` → fsync → atomic rename (a crash mid-write never leaves a half-written
+/// file). `sections` are `(kind, elem_size, payload)` in kind order; the flags bit
+/// [`FLAG_ANALYSIS`] marks an analysis sidecar. Returns the file size.
+pub fn write_container(
+    out: &Path,
+    flags: u32,
+    counts: &ContainerCounts,
+    sections: &[(u32, u32, &[u8])],
+) -> io::Result<u64> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&VERSION.to_le_bytes());
+    bytes.extend_from_slice(&flags.to_le_bytes());
+    bytes.extend_from_slice(&counts.objects.to_le_bytes());
+    bytes.extend_from_slice(&counts.edges.to_le_bytes());
+    bytes.extend_from_slice(&counts.roots.to_le_bytes());
+    bytes.extend_from_slice(&counts.types.to_le_bytes());
+    bytes.extend_from_slice(&(sections.len() as u64).to_le_bytes());
+
+    let table_len = sections.len() * SECTION_ENTRY_LEN;
+    let mut at = (HEADER_LEN + table_len) as u64;
+    let mut entries: Vec<u8> = Vec::with_capacity(table_len);
+    let mut payloads: Vec<u8> = Vec::new();
+    for (kind, elem_size, payload) in sections {
+        at = align(at);
+        entries.extend_from_slice(&kind.to_le_bytes());
+        entries.extend_from_slice(&elem_size.to_le_bytes());
+        entries.extend_from_slice(&at.to_le_bytes());
+        entries.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        let pad = (at - (HEADER_LEN + table_len) as u64 - payloads.len() as u64) as usize;
+        payloads.resize(payloads.len() + pad, 0);
+        payloads.extend_from_slice(payload);
+        at += payload.len() as u64;
+    }
+    bytes.extend_from_slice(&entries);
+    bytes.extend_from_slice(&payloads);
+    let checksum = xxhash_rust::xxh3::xxh3_64(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+
+    write_file(out, &bytes)?;
+    Ok(bytes.len() as u64)
+}
 
 // `RootEntry.kind` (§2.3). The raw `GCRootKind` → this mapping is defined here.
 pub const ROOT_STACK: u8 = 0;
@@ -110,9 +173,23 @@ pub fn briefcase_file_name(host: &str, pid: u32, captured_ns: i64) -> String {
 /// unreadable-but-skippable input was already dealt with at capture time.
 pub fn build_briefcase(spool_path: &Path, out: &Path, info: &BuildInfo) -> io::Result<BuildStats> {
     let raw = read_spool(spool_path)?;
-    let built = assemble(&raw, info);
-    write_file(out, &built.bytes)?;
-    Ok(built.stats)
+    let (mut stats, sections) = assemble(&raw, info);
+    let sections: Vec<(u32, u32, &[u8])> = sections
+        .iter()
+        .map(|(kind, elem_size, payload)| (*kind, *elem_size, payload.as_slice()))
+        .collect();
+    stats.bytes = write_container(
+        out,
+        0,
+        &ContainerCounts {
+            objects: stats.objects,
+            edges: stats.edges,
+            roots: stats.roots,
+            types: stats.types,
+        },
+        &sections,
+    )?;
+    Ok(stats)
 }
 
 /// Pass 2's raw material: the spool, read whole.
@@ -169,12 +246,7 @@ fn read_spool(path: &Path) -> io::Result<Raw> {
     Ok(raw)
 }
 
-struct Built {
-    bytes: Vec<u8>,
-    stats: BuildStats,
-}
-
-fn assemble(raw: &Raw, info: &BuildInfo) -> Built {
+fn assemble(raw: &Raw, info: &BuildInfo) -> (BuildStats, Vec<(u32, u32, Vec<u8>)>) {
     // Type ids → dense indexes, in first-seen order. Nodes whose type id no BulkType
     // event named get a placeholder type each.
     let mut type_index: HashMap<u64, u32> = HashMap::with_capacity(raw.types.len());
@@ -383,40 +455,8 @@ fn assemble(raw: &Raw, info: &BuildInfo) -> Built {
         (SECTION_ROOTS, 16, roots),
         (SECTION_SIZE_OVERFLOW, 16, overflow_bytes),
     ];
-
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&VERSION.to_le_bytes());
-    bytes.extend_from_slice(&0u32.to_le_bytes()); // flags
-    bytes.extend_from_slice(&stats.objects.to_le_bytes());
-    bytes.extend_from_slice(&stats.edges.to_le_bytes());
-    bytes.extend_from_slice(&stats.roots.to_le_bytes());
-    bytes.extend_from_slice(&stats.types.to_le_bytes());
-    bytes.extend_from_slice(&(sections.len() as u64).to_le_bytes());
-
-    let table_len = sections.len() * SECTION_ENTRY_LEN;
-    let mut at = (HEADER_LEN + table_len) as u64;
-    let mut entries: Vec<u8> = Vec::with_capacity(table_len);
-    let mut payloads: Vec<u8> = Vec::new();
-    for (kind, elem_size, payload) in &sections {
-        at = align(at);
-        entries.extend_from_slice(&kind.to_le_bytes());
-        entries.extend_from_slice(&elem_size.to_le_bytes());
-        entries.extend_from_slice(&at.to_le_bytes());
-        entries.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-        let pad = (at - (HEADER_LEN + table_len) as u64 - payloads.len() as u64) as usize;
-        payloads.resize(payloads.len() + pad, 0);
-        payloads.extend_from_slice(payload);
-        at += payload.len() as u64;
-    }
-    bytes.extend_from_slice(&entries);
-    bytes.extend_from_slice(&payloads);
-    let checksum = xxhash_rust::xxh3::xxh3_64(&bytes);
-    bytes.extend_from_slice(&checksum.to_le_bytes());
-
-    let mut stats = stats;
-    stats.bytes = bytes.len() as u64;
-    Built { bytes, stats }
+    // `stats.bytes` is unknown until the container is written; the caller fills it in.
+    (stats, sections)
 }
 
 fn write_file(out: &Path, bytes: &[u8]) -> io::Result<()> {

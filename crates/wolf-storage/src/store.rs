@@ -34,6 +34,21 @@ pub struct ArtifactRow {
     pub pause_ms: f64,
 }
 
+/// One row of the per-type stats table (P2-5): what one snapshot held, aggregated by
+/// type name. Small result tables — the analysis engine computes them; tools query
+/// them instead of walking the heap file. Keyed on (artifact, type name):
+/// re-recording an artifact's stats replaces the old rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotTypeRow {
+    /// The artifact the stats belong to (a `.briefcase` file name, like
+    /// [`ArtifactRow::path`]; plain varchar — analyzed files need not be indexed).
+    pub artifact: String,
+    pub type_name: String,
+    pub objects: u64,
+    pub shallow_bytes: u64,
+    pub retained_bytes: Option<u64>,
+}
+
 /// How much of the host machine the embedded engine may use. DuckDB's own defaults are
 /// one thread per core and ~80% of RAM — right for an analytics workstation, wrong for a
 /// collector that must not disturb the processes it watches. The defaults are small on
@@ -90,6 +105,14 @@ pub trait Storage: Send {
 
     /// The artifact index, newest first.
     fn artifacts(&self) -> Result<Vec<ArtifactRow>>;
+
+    /// Records one artifact's per-type aggregates (P2-5). Re-recording the same
+    /// artifact replaces the old rows (keyed on artifact + type name), so re-running
+    /// analysis never duplicates them.
+    fn insert_snapshot_types(&mut self, rows: &[SnapshotTypeRow]) -> Result<()>;
+
+    /// One artifact's per-type aggregates, name order.
+    fn snapshot_types(&self, artifact: &str) -> Result<Vec<SnapshotTypeRow>>;
 }
 
 /// Parses a stored target id; a corrupt row fails the query instead of being silently

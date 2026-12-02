@@ -7,6 +7,7 @@ use std::mem::{size_of, zeroed};
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
@@ -16,7 +17,6 @@ use windows_sys::Win32::System::ProcessStatus::{
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
 use crate::sample::ProcessSample;
 
@@ -137,7 +137,12 @@ pub(crate) fn free_space_bytes(path: &Path) -> io::Result<u64> {
     let mut free: u64 = 0;
     // SAFETY: `wide` is null-terminated and outlives the call; `free` is a valid out-param.
     let ok = unsafe {
-        GetDiskFreeSpaceExW(wide.as_ptr(), &mut free as *mut u64 as *mut _, std::ptr::null_mut(), std::ptr::null_mut())
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free as *mut u64 as *mut _,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
     };
     if ok == 0 {
         return Err(io::Error::last_os_error());

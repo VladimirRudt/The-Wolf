@@ -16,7 +16,7 @@ use wolf_contract::{Event, Point, SeriesId, TargetId, Timestamp};
 
 use crate::duckdb::{STORAGE_FILE, raw_artifact_row};
 use crate::store::parse_target;
-use crate::{ArtifactRow, Result, TargetInfo};
+use crate::{ArtifactRow, Result, SnapshotTypeRow, TargetInfo};
 
 /// The catalog alias the store file is attached under.
 const STORAGE: &str = "storage";
@@ -140,6 +140,42 @@ impl QueryStore {
             artifacts.push(row.try_into()?);
         }
         Ok(artifacts)
+    }
+
+    /// One artifact's per-type aggregates (P2-5), name order. A store file from
+    /// before schema v3 has no `snapshot_types` table: empty, not an error.
+    pub fn snapshot_types(&self, artifact: &str) -> Result<Vec<SnapshotTypeRow>> {
+        if !self.has_table("snapshot_types")? {
+            return Ok(Vec::new());
+        }
+        let rows = self.query(
+            &format!(
+                "SELECT artifact, type_name, objects, shallow_bytes, retained_bytes
+                 FROM {STORAGE}.snapshot_types WHERE artifact = ? ORDER BY type_name"
+            ),
+            vec![Value::from(artifact.to_owned())],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(artifact, type_name, objects, shallow_bytes, retained_bytes)| SnapshotTypeRow {
+                    artifact,
+                    type_name,
+                    objects: objects as u64,
+                    shallow_bytes: shallow_bytes as u64,
+                    retained_bytes: retained_bytes.map(|bytes| bytes as u64),
+                },
+            )
+            .collect())
     }
 
     /// Whether the attached store has this table.

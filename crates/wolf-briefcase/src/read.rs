@@ -11,8 +11,8 @@ use memmap2::Mmap;
 use thiserror::Error;
 
 use crate::build::{
-    MAGIC, SECTION_EDGE_OFFSETS, SECTION_EDGE_TARGETS, SECTION_METADATA, SECTION_OBJ_ADDRESS,
-    SECTION_OBJ_GENERATION, SECTION_OBJ_SIZE, SECTION_OBJ_TYPE, SECTION_ROOTS,
+    FLAG_ANALYSIS, MAGIC, SECTION_EDGE_OFFSETS, SECTION_EDGE_TARGETS, SECTION_METADATA,
+    SECTION_OBJ_ADDRESS, SECTION_OBJ_GENERATION, SECTION_OBJ_SIZE, SECTION_OBJ_TYPE, SECTION_ROOTS,
     SECTION_SIZE_OVERFLOW, SECTION_STRING_BYTES, SECTION_STRING_OFFSETS, SECTION_TYPE_FLAGS,
     VERSION,
 };
@@ -91,6 +91,9 @@ fn validate_table(bytes: &[u8]) -> Result<SectionTable, ReadError> {
     }
     if u32_at(bytes, 8)? != VERSION {
         return Err(bad("unsupported version"));
+    }
+    if u32_at(bytes, 12)? & FLAG_ANALYSIS != 0 {
+        return Err(bad("analysis sidecar, not a snapshot"));
     }
     // The checksum covers the whole file before the footer; verifying at open costs
     // one sequential read (xxh3 runs at memory speed) and catches torn writes.
@@ -224,14 +227,14 @@ fn validate_table(bytes: &[u8]) -> Result<SectionTable, ReadError> {
     Ok(table)
 }
 
-fn u32_at(bytes: &[u8], at: usize) -> Result<u32, ReadError> {
+pub(crate) fn u32_at(bytes: &[u8], at: usize) -> Result<u32, ReadError> {
     let field = bytes
         .get(at..at + 4)
         .ok_or(ReadError::Invalid("header field past end of file"))?;
     Ok(u32::from_le_bytes(field.try_into().expect("4")))
 }
 
-fn u64_at(bytes: &[u8], at: usize) -> Result<u64, ReadError> {
+pub(crate) fn u64_at(bytes: &[u8], at: usize) -> Result<u64, ReadError> {
     let field = bytes
         .get(at..at + 8)
         .ok_or(ReadError::Invalid("header field past end of file"))?;
@@ -239,9 +242,14 @@ fn u64_at(bytes: &[u8], at: usize) -> Result<u64, ReadError> {
 }
 
 /// Validated cast of a section to a typed slice; fails (not panics) on misalignment.
-fn cast<T: Pod>(bytes: &[u8]) -> Result<&[T], ReadError> {
+pub(crate) fn cast<T: Pod>(bytes: &[u8]) -> Result<&[T], ReadError> {
     bytemuck::try_cast_slice(bytes).map_err(|_| ReadError::Invalid("section misaligned or partial"))
 }
+
+/// Header layout shared with the sidecar reader (`docs/briefcase-format.md` §2.1).
+pub(crate) const HEADER_LEN_SHARED: usize = HEADER_LEN;
+pub(crate) const SECTION_ENTRY_LEN_SHARED: usize = SECTION_ENTRY_LEN;
+pub(crate) const FOOTER_LEN_SHARED: usize = FOOTER_LEN;
 
 /// An open `.briefcase`: mapped, validated, ready for zero-copy queries. Cheap to open
 /// (validation is a few O(N) passes plus the checksum's sequential read).

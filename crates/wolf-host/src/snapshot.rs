@@ -357,8 +357,8 @@ use std::collections::{HashMap, HashSet};
 use serde_json::json;
 use wolf_contract::{ArtifactRef, Command, CommandResult, CommandStatus, Event};
 use wolf_dotnet::{
-    ARTIFACT_KIND_BRIEFCASE, COMMAND_HEAP_SNAPSHOT, EVENT_SNAPSHOT_FAILED,
-    EVENT_SNAPSHOT_FINISHED, EVENT_SNAPSHOT_STARTED,
+    ARTIFACT_KIND_BRIEFCASE, COMMAND_HEAP_SNAPSHOT, EVENT_SNAPSHOT_FAILED, EVENT_SNAPSHOT_FINISHED,
+    EVENT_SNAPSHOT_STARTED,
 };
 use wolf_process::free_space_bytes;
 use wolf_storage::ArtifactRow;
@@ -708,7 +708,9 @@ mod tests {
         });
         let dir = std::env::temp_dir();
         manager.admit(42, None, &dir).expect("first admits");
-        let reason = manager.admit(43, None, &dir).expect_err("other target rejects");
+        let reason = manager
+            .admit(43, None, &dir)
+            .expect_err("other target rejects");
         assert!(reason.contains("concurrency"), "{reason}");
     }
 
@@ -721,7 +723,7 @@ mod tests {
         let reason = manager.admit(42, None, &dir).expect_err("too soon rejects");
         assert!(reason.contains("min_interval_s"), "{reason}");
 
-        let mut no_interval = manager(SnapshotLimits {
+        let mut no_interval = SnapshotManager::new(SnapshotLimits {
             min_interval: Duration::ZERO,
             ..limits()
         });
@@ -744,7 +746,7 @@ mod tests {
         assert!(reason.contains("insufficient disk space"), "{reason}");
 
         // The 40-bytes/object estimate raises the floor when the count is known (§6.1).
-        let mut manager = manager(limits());
+        let mut manager = SnapshotManager::new(limits());
         manager
             .admit(42, Some(1_000_000), &std::env::temp_dir())
             .expect("40 MB estimate fits any test disk");
@@ -768,7 +770,9 @@ mod tests {
         assert_eq!(report.events[0].data["command_id"], "c-1");
 
         unknown.name = COMMAND_HEAP_SNAPSHOT.into();
-        manager.admit(42, None, &std::env::temp_dir()).expect("admit");
+        manager
+            .admit(42, None, &std::env::temp_dir())
+            .expect("admit");
         let report = manager.execute_with(&unknown, 42, &std::env::temp_dir(), None, || {
             panic!("rejected commands never reach the capture")
         });
@@ -786,9 +790,8 @@ mod tests {
     fn a_successful_command_reports_events_and_the_artifact_row() {
         let mut manager = manager(limits());
         let command = command(COMMAND_HEAP_SNAPSHOT);
-        let report = manager.execute_with(&command, 42, &std::env::temp_dir(), None, || {
-            Ok(summary())
-        });
+        let report =
+            manager.execute_with(&command, 42, &std::env::temp_dir(), None, || Ok(summary()));
 
         assert_eq!(report.result.status, CommandStatus::Done);
         let artifact = report.result.artifact.expect("artifact ref");
@@ -831,7 +834,10 @@ mod tests {
         assert!(report.artifact.is_none());
         assert_eq!(report.events.len(), 2);
         assert_eq!(report.events[1].kind, EVENT_SNAPSHOT_FAILED);
-        assert_eq!(report.events[1].data["error"], "block gap in the dump stream");
+        assert_eq!(
+            report.events[1].data["error"],
+            "block gap in the dump stream"
+        );
         assert!(report.events[1].data.get("rejected").is_none());
 
         // A retry right after a failure is rejected: the target may have paid the pause.
