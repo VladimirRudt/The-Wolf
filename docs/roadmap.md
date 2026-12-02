@@ -43,7 +43,7 @@ Phased plan. Each task is sized to be implemented in one focused session (human 
 
 | ID | Task | Done when |
 |---|---|---|
-| P2-1 | `wolf-dotnet`: heap-dump session (replicate `dotnet-gcdump` config); spool GCBulk* events to temp file | Capture completes on sample apps; session closed; telemetry session unaffected |
+| ✅ P2-1 | `wolf-dotnet`: heap-dump session (replicate `dotnet-gcdump` config); spool GCBulk* events to temp file | Capture completes on sample apps; session closed; telemetry session unaffected |
 | P2-2 | `wolf-briefcase`: writer (two-pass build, atomic rename, checksum) | Briefcase per-type object counts match `dotnet-gcdump report` for the same moment (± a few %) |
 | P2-3 | `wolf-briefcase`: mmap reader with validation; fuzz test the validator | Corrupted files rejected without panics (fuzz run) |
 | P2-4 | Safety limits for `heap_snapshot` (interval, concurrency, disk space) + snapshot events + artifact index in storage | Limit tests; rejected commands return reasons |
@@ -95,6 +95,6 @@ Phased plan. Each task is sized to be implemented in one focused session (human 
 ## Open questions
 
 - ~~Exact `.nettrace` version(s) to support first~~ — answered: NetTrace v4 framing + v5 metadata tags, written by every runtime .NET 6 → main; no runtime writes v6 (`collector-dotnet.md` §3.1).
-- Whether EventPipe heap dumps provide per-object generation; if not, how to derive it.
+- ~~Whether EventPipe heap dumps provide per-object generation; if not, how to derive it~~ — answered: not per object; derive from `GCGenerationRange` address ranges, which require adding `GCHeapSurvivalAndMovement` (`0x400000`) to the snapshot keywords (`collector-dotnet.md` §6.2).
 - Rule configuration format (TOML/YAML).
 - UI tech for the MCP app chart.

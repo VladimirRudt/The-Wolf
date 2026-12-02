@@ -1,7 +1,8 @@
 //! `mrwolf [--db DIR] <pid>...` — attach to running .NET processes and collect until
 //! ctrl-c. `mrwolf watch [--db DIR] [pid]...` — the same, with a live terminal view
-//! (P1-9); without pids it first shows a target picker. Thin: argument parsing and the
-//! final report; the logic is in the library.
+//! (P1-9); without pids it first shows a target picker. `mrwolf snapshot [--out DIR]
+//! <pid>` — capture one heap dump to a spool file (P2-1). Thin: argument parsing and
+//! the final report; the logic is in the library.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -9,9 +10,12 @@ use std::process::ExitCode;
 use wolf_host::{HostConfig, run};
 
 fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1).peekable();
+    if args.next_if_eq("snapshot").is_some() {
+        return snapshot(args);
+    }
     let mut config = HostConfig::default();
     let mut watch = false;
-    let mut args = std::env::args().skip(1).peekable();
     if args.next_if_eq("watch").is_some() {
         watch = true;
     }
@@ -75,14 +79,82 @@ fn main() -> ExitCode {
     }
 }
 
+/// `mrwolf snapshot [--out <dir>] <pid>`: capture one heap dump to a spool file (P2-1;
+/// the `.briefcase` build arrives with P2-2). Needs a tokio driver for the IPC
+/// request/response parts, like the host's `wolf-runtime` thread.
+fn snapshot(mut args: std::iter::Peekable<std::iter::Skip<std::env::Args>>) -> ExitCode {
+    let mut out_dir = std::env::temp_dir();
+    let mut pid = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--out" => {
+                let Some(path) = args.next() else {
+                    return usage();
+                };
+                out_dir = PathBuf::from(path);
+            }
+            _ => match arg.parse::<u32>() {
+                Ok(value) => pid = Some(value),
+                Err(_) => {
+                    eprintln!("mrwolf: not a pid: {arg:?}");
+                    return usage();
+                }
+            },
+        }
+    }
+    let Some(pid) = pid else {
+        return usage();
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("mrwolf: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let handle = runtime.handle().clone();
+    std::thread::Builder::new()
+        .name("wolf-runtime".into())
+        .spawn(move || runtime.block_on(std::future::pending::<()>()))
+        .expect("wolf-runtime");
+    match wolf_host::capture_heap_dump(pid, &out_dir, &handle) {
+        Ok(outcome) => {
+            println!(
+                "mrwolf: snapshot of {pid}: {} objects, {} edges, {} types, {} roots; \
+                 GC #{} paused the app {:.1} ms; spool: {}",
+                outcome.nodes,
+                outcome.edges,
+                outcome.types,
+                outcome.roots,
+                outcome.gc_number,
+                outcome.pause_ns as f64 / 1e6,
+                outcome.spool_path.display(),
+            );
+            if outcome.unreadable > 0 {
+                println!("mrwolf: {} dump events were unreadable", outcome.unreadable);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("mrwolf: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn usage() -> ExitCode {
     eprintln!(
         "mrwolf {} — attach to running .NET processes and store their telemetry\n\
          usage: mrwolf [--db <dir>] <pid>...\n\
          \x20       mrwolf watch [--db <dir>] [pid]...\n\
+         \x20       mrwolf snapshot [--out <dir>] <pid>\n\
          \n\
          watch         collect and show a live terminal view (charts, GC log, storage\n\
          \x20             queries); without pids, pick targets interactively\n\
+         snapshot      capture one heap dump to a spool file (default dir: temp)\n\
          --db <dir>    store directory; everything lands in storage.duckdb inside it\n\
          \x20             (default: wolf.db)\n\
          <pid>...      pids of .NET processes to watch; stop with ctrl-c",

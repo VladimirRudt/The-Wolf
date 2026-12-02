@@ -3,7 +3,9 @@
 //! and the telemetry session configuration.
 
 use wolf_contract::TargetId;
-use wolf_dotnet::{EcSeries, GcSeries};
+use wolf_dotnet::{
+    EcSeries, GcSeries, HEAP_DUMP_KEYWORDS, HEAP_DUMP_PROVIDER, TYPE_FLUSH_PROVIDER,
+};
 use wolf_ipc::{DiagnosticsClient, EventLevel, ProcessInfo, Provider, SessionConfig, discover};
 use wolf_process::process_start_time;
 
@@ -22,6 +24,31 @@ pub fn telemetry_session_config() -> SessionConfig {
         Provider::new("System.Runtime", 0, EventLevel::Informational)
             .with_argument("EventCounterIntervalSec", "1"),
     ])
+}
+
+/// The heap-dump session (`docs/collector-dotnet.md` §6.2): `GCHeapSnapshot` keywords at
+/// Verbose, which induce a full GC and stream the heap walk. `dotnet-gcdump` uses a
+/// 1024 MB runtime buffer; the pause delays our reads, so we match it. No rundown, no
+/// stacks: type names come inline in `BulkType`.
+pub fn heap_dump_session_config() -> SessionConfig {
+    let mut config = SessionConfig::new(vec![Provider::new(
+        HEAP_DUMP_PROVIDER,
+        HEAP_DUMP_KEYWORDS,
+        EventLevel::Verbose,
+    )]);
+    config.circular_buffer_mb = 1024;
+    config
+}
+
+/// The pre-dump type-table flush (§6.2, step 0): the runtime flushes its type table when
+/// a session enables the sample profiler, so `BulkType` names are complete. One event is
+/// enough; close it immediately.
+pub fn type_flush_session_config() -> SessionConfig {
+    SessionConfig::new(vec![Provider::new(
+        TYPE_FLUSH_PROVIDER,
+        0,
+        EventLevel::Informational,
+    )])
 }
 
 /// One attached target, before its session starts: everything the blocks and the host

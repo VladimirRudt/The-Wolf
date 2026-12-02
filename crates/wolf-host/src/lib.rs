@@ -34,12 +34,16 @@ mod error;
 mod host;
 mod producers;
 mod sampler;
+mod snapshot;
 mod stats;
 mod telemetry;
 mod watch;
 mod writer;
 
-pub use attach::{Attached, attach, host_name, target_id, telemetry_session_config};
+pub use attach::{
+    Attached, attach, heap_dump_session_config, host_name, target_id, telemetry_session_config,
+    type_flush_session_config,
+};
 pub use error::{Error, Result};
 pub use host::{HostConfig, HostReport, run};
 pub use producers::session::{
@@ -47,6 +51,7 @@ pub use producers::session::{
 };
 pub use producers::{SessionStats, SessionStatsSnapshot};
 pub use sampler::{ProcessIn, ProcessTarget, Sampler};
+pub use snapshot::{SnapshotOutcome, capture_heap_dump};
 pub use stats::{HostStats, HostStatsSnapshot};
 pub use telemetry::SelfTelemetry;
 pub use watch::{PickerResult, Watch, pick_targets};

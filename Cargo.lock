@@ -2614,6 +2614,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "wolf-briefcase",
  "wolf-contract",
  "wolf-dotnet",
  "wolf-ipc",

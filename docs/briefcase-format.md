@@ -85,9 +85,9 @@ struct RootEntry {
     root_id: u64,          // source-specific id (e.g. handle id), 0 if none
 }
 ```
-Mapping from EventPipe root kinds/flags to this enum is defined in `wolf-briefcase` and must be documented there *(verify source kinds)*.
+Mapping from EventPipe root kinds/flags to this enum (source kinds verified in `ClrEtwAll.man`; the mapping itself is defined in `wolf-briefcase`): `GCRootKind` Stack → 0, Handle → 1, Finalizer → 2, `GCBulkRootStaticVar` roots → 3, everything else (Older, SizedRef, Overflow, DependentHandle, NewFQ, Steal, BGC) → 4. `GCRootFlags` bits map 1:1 (Pinning → bit 0, WeakRef → bit 1, Interior → bit 2, RefCounted → bit 3).
 
-**Generation per object:** EventPipe heap-dump events may not carry generation per object. If not available, derive it from generation address ranges if the session provides them, otherwise store 255 *(verify)*.
+**Generation per object:** heap-dump events do not carry generation per object. Derive it from `GCGenerationRange` address ranges (emitted when `GCHeapSurvivalAndMovement` is added to the snapshot keywords); if no ranges were captured, store 255.
 
 ### 2.4 Footer
 `xxh3_64` (or CRC32C) checksum over all bytes before the footer, written last.

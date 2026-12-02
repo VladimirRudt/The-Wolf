@@ -27,6 +27,9 @@ pub enum Error {
     /// Every pid failed to attach; there is nothing to do.
     #[error("no targets could be attached")]
     NoTargets,
+    /// A heap-dump capture failed: no heap, a block gap, a timeout (§6.2, §8).
+    #[error("snapshot: {0}")]
+    Snapshot(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

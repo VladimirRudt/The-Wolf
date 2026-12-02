@@ -272,9 +272,8 @@ fn start_target(
         Ok(session) => session,
         Err(error) => {
             let target = SessionTarget::new(id, first_seen, gc, ec, flags.clone());
-            let _ = writer_tx.send(target.attach_failed_event(&format!(
-                "session failed to start: {error}"
-            )));
+            let _ = writer_tx
+                .send(target.attach_failed_event(&format!("session failed to start: {error}")));
             return Err(Error::Ipc(error));
         }
     };
@@ -362,7 +361,7 @@ fn supervise(
             }
         }
         if now >= next_report {
-            report(ctxs, &stats, self_telemetry, self_tx, view.is_none());
+            report(ctxs, stats, self_telemetry, self_tx, view.is_none());
             next_report = now + config.report_interval;
         }
         let worker_died = writer_handle.is_finished() || sampler_handle.is_finished();

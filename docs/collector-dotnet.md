@@ -210,14 +210,21 @@ The .NET collector reports `{ name: "dotnet", commands: ["heap_snapshot"] }` (`a
 - Rejections return `status: "rejected"` with the reason in `message`; emit an event.
 
 ### 6.2 Capture (EventPipe heap dump, same approach as `dotnet-gcdump`)
-1. Open a **second, separate** EventPipe session with the GC heap-dump keyword set (GC + GCHeapCollect + GCHeapDump + Type + GCHeapAndTypeNames, level Verbose) *(verify exact keywords by reading `dotnet-gcdump` source)*. This triggers an induced full GC and a heap walk.
-2. Receive and spool to a temp file, without processing:
-   - `GCBulkType` — type id → name, flags
-   - `GCBulkNode` — object address, size, type id, edge count
-   - `GCBulkEdge` — referenced address (edges belong to nodes in order, by edge count)
-   - `GCBulkRootEdge` — root object address, root kind, flags, root id
-   - `GCBulkRootStaticVar`, `GCBulkRootConditionalWeakTableElementEdge` and other root/edge kinds as encountered *(verify list)*
-3. Detect completion (GC end for the induced GC / end markers *(verify)*), then stop the session.
+Verified against `EventPipeDotNetHeapDumper.cs` / `DotNetHeapDumpGraphReader.cs` (dotnet/diagnostics), `ClrEtwAll.man` (dotnet/runtime) and `ClrTraceEventParser.cs` (TraceEvent).
+
+0. **Type-table flush first**: open a short session with `Microsoft-DotNETCore-SampleProfiler` (Informational), wait for the first event, close it. This makes the runtime flush its type table so `BulkType` events carry complete names.
+1. Open a **second, separate** EventPipe session: provider `Microsoft-Windows-DotNETRuntime`, level Verbose, keywords `GCHeapSnapshot = GC | GCHeapCollect | GCHeapDump | GCHeapAndTypeNames | Type` = `0x1980001`; `GCHeapCollect` is what induces the full GC. Add `GCHeapSurvivalAndMovement` (`0x400000`) to also receive `GCGenerationRange` (generation address ranges → per-object generation in the briefcase). `dotnet-gcdump` asks for non-lossy ("Block") buffering on .NET 11+ and falls back to lossy otherwise; either way, `GCBulkNode`/`GCBulkEdge` block-`Index` continuity is the integrity check — a gap means a dropped block and a failed snapshot.
+2. Receive and spool to a temp file, without processing (event ids from `ClrEtwAll.man`):
+   - `BulkType` (15) — type id → module id, flags (`TypeFlagsMap`: 0x1 Delegate, 0x2 Finalizable, 0x4 ExternallyImplementedCOMObject, 0x8 Array, 0x10 ModuleBaseAddress), UTF-16 name
+   - `GCBulkNode` (18) — object address, size, type id, edge count
+   - `GCBulkEdge` (19) — referenced address, field id; edges belong to nodes in stream order, by each node's edge count
+   - `GCBulkRootEdge` (16) — root object address, kind (`GCRootKind`: 0 Stack, 1 Finalizer, 2 Handle, 3 Older, 4 SizedRef, 5 Overflow, 6 DependentHandle, 7 NewFQ, 8 Steal, 9 BGC), flags (`GCRootFlags`: 0x1 Pinning, 0x2 WeakRef, 0x4 Interior, 0x8 RefCounted), root id
+   - `GCBulkRootStaticVar` (38) — static roots with type id and field name
+   - `GCBulkRootConditionalWeakTableElementEdge` (17) — dependent handles (key node → value node)
+   - `GCBulkRCW` (37), `GCBulkRootCCW` (36) — COM interop wrappers
+   - `GCGenerationRange` (23) — per-segment generation address ranges
+   - `GenAwareBegin`/`GenAwareEnd` (206/207) — heap-dump boundary markers
+3. Detect completion: the induced GC's `GCStart` (gen 2, non-background, induced) gives the GC number; the matching `GCEnd` completes the dump. Timeouts as in `dotnet-gcdump`: no dump data within ~5 s → assume no heap; overall timeout default ~30 s. Then stop the session.
 4. Telemetry session keeps running throughout.
 5. Measure pause (from the telemetry session's suspend/restart events) and record it.
 

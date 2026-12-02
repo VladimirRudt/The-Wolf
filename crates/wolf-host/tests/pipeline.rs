@@ -98,11 +98,11 @@ fn session(flags: &TargetFlags) -> (SessionTarget, Vec<StoreOp>) {
 fn telemetry_flows_through_the_writer() {
     let mut rig = Rig::start();
     let flags = TargetFlags::new();
-    let (mut target, ops) = session(&flags);
+    let (mut session_target, ops) = session(&flags);
     drain(&mut rig, ops);
 
     let mut mapped = Vec::new();
-    target.map(
+    session_target.map(
         SessionItem::Telemetry(DotnetTelemetry::Gc(gc_completed(2))),
         &rig.stats,
         &mut |op| mapped.push(op),
@@ -147,11 +147,11 @@ fn telemetry_flows_through_the_writer() {
 fn stream_end_detaches_the_target_with_a_reason() {
     let mut rig = Rig::start();
     let flags = TargetFlags::new();
-    let (mut target, ops) = session(&flags);
+    let (mut session_target, ops) = session(&flags);
     drain(&mut rig, ops);
 
     let mut mapped = Vec::new();
-    target.map(
+    session_target.map(
         SessionItem::Ended(SessionEnd::StreamClosed),
         &rig.stats,
         &mut |op| mapped.push(op),
@@ -201,12 +201,12 @@ fn stream_end_detaches_the_target_with_a_reason() {
 fn a_stream_error_records_session_lost_and_detached() {
     let mut rig = Rig::start();
     let flags = TargetFlags::new();
-    let (mut target, ops) = session(&flags);
+    let (mut session_target, ops) = session(&flags);
     drain(&mut rig, ops);
 
     let error = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "pipe broke");
     let mut mapped = Vec::new();
-    target.map(
+    session_target.map(
         SessionItem::Ended(SessionEnd::Io(error)),
         &rig.stats,
         &mut |op| mapped.push(op),

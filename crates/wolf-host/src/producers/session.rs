@@ -10,6 +10,7 @@
 //! lifecycle flags) and is I/O-free for the same reason; [`run_session`] is the thin
 //! I/O loop around them.
 
+use std::cell::Cell;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -208,10 +209,7 @@ impl SessionTarget {
                         let reason = error.to_string();
                         emit(self.event(
                             SESSION_LOST,
-                            event_data([
-                                ("kind", json!("telemetry")),
-                                ("reason", json!(reason)),
-                            ]),
+                            event_data([("kind", json!("telemetry")), ("reason", json!(reason))]),
                         ));
                         emit(self.event(TARGET_DETACHED, event_data([("reason", json!("error"))])));
                     }
@@ -352,17 +350,17 @@ pub fn run_session(
     let _ = tx.send(target.register_op());
     let _ = tx.send(target.attached_event(&info));
     let _ = tx.send(target.started_event(session_id));
-    let mut alive = true;
+    let alive = Cell::new(true);
     let mut forward = |item| {
         target.map(item, &host_stats, &mut |op| {
             if tx.send(op).is_err() {
                 // The writer is gone; keep decoding nothing, just unwind.
-                alive = false;
+                alive.set(false);
             }
         });
     };
     let end = loop {
-        if !alive {
+        if !alive.get() {
             // Report a clean end; the record itself will fail to send, which is fine.
             break SessionEnd::StreamClosed;
         }
