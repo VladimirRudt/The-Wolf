@@ -163,4 +163,4 @@ Working copy: uncompressed (required for mmap). For copying/archiving: `zstd`, d
 ## 8. Versioning
 
 - `version` = 1 for this spec. Additive changes (new sections) don't bump the major version. Layout changes to existing sections do.
-- Keep a test corpus of small briefcases per version; readers must open all of them.
+- Keep a test corpus of small briefcases per version; readers must open all of them. The corpus lives in `testdata/briefcase/` (regenerate with `cargo run -p wolf-briefcase --example make_corpus`); `wolf-briefcase`'s reader tests open every file there.

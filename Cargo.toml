@@ -18,7 +18,9 @@ wolf-process = { path = "crates/wolf-process" }
 wolf-briefcase = { path = "crates/wolf-briefcase" }
 wolf-storage = { path = "crates/wolf-storage" }
 crossbeam-queue = "0.3"
+bytemuck = { version = "1", features = ["derive"] }
 duckdb = { version = "1.2", default-features = false, features = ["bundled"] }
+memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

@@ -1,6 +1,7 @@
 /target
 *.briefcase
 *.nettrace
+!testdata/**/*.briefcase
 !testdata/**/*.nettrace
 bin/
 obj/
