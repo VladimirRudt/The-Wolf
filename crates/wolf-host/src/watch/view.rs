@@ -683,7 +683,7 @@ mod tests {
             kind: "dotnet.gc".to_owned(),
             data: serde_json::json!({"pause_ms": 1.0})
                 .as_object()
-                .unwrap()
+                .expect("object")
                 .clone(),
         };
         let results = vec![

@@ -85,7 +85,9 @@ struct RootEntry {
     root_id: u64,          // source-specific id (e.g. handle id), 0 if none
 }
 ```
-Mapping from EventPipe root kinds/flags to this enum (source kinds verified in `ClrEtwAll.man`; the mapping itself is defined in `wolf-briefcase`): `GCRootKind` Stack → 0, Handle → 1, Finalizer → 2, `GCBulkRootStaticVar` roots → 3, everything else (Older, SizedRef, Overflow, DependentHandle, NewFQ, Steal, BGC) → 4. `GCRootFlags` bits map 1:1 (Pinning → bit 0, WeakRef → bit 1, Interior → bit 2, RefCounted → bit 3).
+Mapping from EventPipe root kinds/flags to this enum (source kinds verified in `ClrEtwAll.man`; the mapping itself is defined in `wolf-briefcase`): `GCRootKind` Stack → 0, Handle → 1, Finalizer → 2, `GCBulkRootStaticVar` roots → 3, everything else (Older, SizedRef, Overflow, DependentHandle, NewFQ, Steal, BGC, `GCBulkRootCCW`) → 4. `GCRootFlags` bits map 1:1 (Pinning → bit 0, WeakRef → bit 1, Interior → bit 2, RefCounted → bit 3).
+
+Two root-adjacent event families get special treatment in v1: a dependent handle (`GCBulkRootConditionalWeakTableElementEdge`) becomes a root (kind 4) on its **key** plus a graph edge key → value in the CSR (the standard approximation — the value lives as long as the key); `GCBulkRCW` has no root event, so v1 only counts RCWs in the metadata section rather than inventing roots. StaticVar field names are not in v1 (no place in `RootEntry`).
 
 **Generation per object:** heap-dump events do not carry generation per object. Derive it from `GCGenerationRange` address ranges (emitted when `GCHeapSurvivalAndMovement` is added to the snapshot keywords); if no ranges were captured, store 255.
 
