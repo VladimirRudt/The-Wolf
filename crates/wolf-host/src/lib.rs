@@ -29,20 +29,23 @@
 //! (`store_ring`); counter strings are rented from the EC pool (`wolf-dotnet`); batch
 //! buffers keep steady-state capacity. Nothing in the data path grows with uptime.
 
+mod allocs;
 mod attach;
 mod error;
 mod host;
 mod producers;
 mod sampler;
+mod situation;
 mod snapshot;
 mod stats;
 mod telemetry;
 mod watch;
 mod writer;
 
+pub use allocs::{AllocCapture, AllocRing, capture_allocs};
 pub use attach::{
-    Attached, attach, heap_dump_session_config, host_name, target_id, telemetry_session_config,
-    type_flush_session_config,
+    Attached, alloc_session_config, attach, heap_dump_session_config, host_name, target_id,
+    telemetry_session_config, type_flush_session_config,
 };
 pub use error::{Error, Result};
 pub use host::{HostConfig, HostReport, run};
@@ -51,6 +54,7 @@ pub use producers::session::{
 };
 pub use producers::{SessionStats, SessionStatsSnapshot};
 pub use sampler::{ProcessIn, ProcessTarget, Sampler};
+pub use situation::gather_situation;
 pub use snapshot::{
     CaptureSummary, SnapshotLimits, SnapshotManager, SnapshotOutcome, SnapshotReport,
     capture_heap_dump, unknown_types_warning,

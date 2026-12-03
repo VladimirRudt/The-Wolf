@@ -2678,6 +2678,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "wolf-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "wolf-analysis",
+ "wolf-briefcase",
+ "wolf-contract",
+ "wolf-dotnet",
+ "wolf-host",
+ "wolf-storage",
+]
+
+[[package]]
 name = "wolf-nettrace"
 version = "0.1.0"
 dependencies = [

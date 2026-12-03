@@ -76,6 +76,8 @@ pub struct NettraceParser {
 struct StreamState {
     phase: Phase,
     metadata: HashMap<u32, EventMetadata>,
+    /// Call stacks defined by StackBlocks, by global stack id (stackwalk sessions only).
+    stacks: HashMap<u32, Box<[u64]>>,
     sequences: SequenceTracker,
     stats: Stats,
 }
@@ -121,6 +123,7 @@ impl NettraceParser {
             stream: StreamState {
                 phase: Phase::Header,
                 metadata: HashMap::new(),
+                stacks: HashMap::new(),
                 sequences: SequenceTracker::default(),
                 stats: Stats::default(),
             },
@@ -258,6 +261,7 @@ impl StreamState {
 
                 let Self {
                     metadata,
+                    stacks,
                     sequences,
                     stats,
                     ..
@@ -267,12 +271,11 @@ impl StreamState {
                 } else {
                     match header.name {
                         b"EventBlock" => blocks::event_block(
-                            payload, trace, metadata, sequences, stats, on_event,
+                            payload, trace, metadata, stacks, sequences, stats, on_event,
                         ),
                         b"MetadataBlock" => blocks::metadata_block(payload, metadata, stats),
                         b"SPBlock" => blocks::sequence_point_block(payload, sequences, stats),
-                        // Stacks matter only with stackwalk on (allocation sampling, P3-5).
-                        b"StackBlock" => Ok(()),
+                        b"StackBlock" => blocks::stack_block(payload, stacks),
                         _ => Err(Malformed("unknown block type")),
                     }
                 };
@@ -357,6 +360,7 @@ mod tests {
         event_id: u32,
         thread_id: u64,
         timestamp: i64,
+        stack: Vec<u64>,
         payload: Vec<u8>,
     }
 
@@ -376,6 +380,7 @@ mod tests {
                     event_id: event.metadata.event_id,
                     thread_id: event.thread_id,
                     timestamp: event.timestamp,
+                    stack: event.stack.to_vec(),
                     payload: event.payload.to_vec(),
                 });
             });
@@ -404,6 +409,7 @@ mod tests {
             capture_thread: 0x2A,
             thread: 0x2B,
             timestamp,
+            stack_id: 0,
             payload: payload.to_vec(),
         }
     }
@@ -444,6 +450,29 @@ mod tests {
             assert_eq!(split.expect("parse"), whole, "chunk size {chunk}");
             assert!(parser.is_finished());
         }
+    }
+
+    #[test]
+    fn events_carry_their_stack_from_stack_blocks() {
+        use crate::test_stream::stack_block;
+        let mut stacked = event(1, 1, 1000, &[1]);
+        stacked.stack_id = 1;
+        let plain = event(1, 2, 1010, &[2]);
+        let stream = StreamBuilder::new()
+            .block("MetadataBlock", 2, &gc_metadata())
+            .block("StackBlock", 2, &stack_block(1, &[&[0xAAAA, 0xBBBB]]))
+            .block(
+                "EventBlock",
+                2,
+                &event_block(&[stacked, plain]),
+            )
+            .end();
+        let (seen, parser) = parse(&stream, 3);
+        let seen = seen.expect("parse");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].stack, vec![0xAAAA, 0xBBBB]);
+        assert!(seen[1].stack.is_empty());
+        assert_eq!(parser.stats().events, 2);
     }
 
     #[test]

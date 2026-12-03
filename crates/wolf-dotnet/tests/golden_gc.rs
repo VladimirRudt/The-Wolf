@@ -123,6 +123,7 @@ fn shuffled_thread_order_gives_the_same_gcs() {
                     thread_id: owned.thread_id,
                     timestamp: owned.timestamp,
                     payload: &owned.payload,
+                    stack: &[],
                     trace: &owned.trace,
                 };
                 correlator.on_event(&event, &mut |gc| gcs.push(gc));

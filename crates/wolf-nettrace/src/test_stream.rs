@@ -121,6 +121,8 @@ pub(crate) struct TestEvent {
     pub(crate) capture_thread: u64,
     pub(crate) thread: u64,
     pub(crate) timestamp: u64,
+    /// Stack id; 0 = no stack (the flag is written only when non-zero).
+    pub(crate) stack_id: u32,
     pub(crate) payload: Vec<u8>,
 }
 
@@ -128,8 +130,11 @@ pub(crate) struct TestEvent {
 pub(crate) fn event_block(events: &[TestEvent]) -> Vec<u8> {
     let mut bytes = event_block_payload();
     let (mut sequence, mut timestamp) = (0u32, 0u64);
+    // Stack ids are sticky like thread ids: the flag is written when the value changes.
+    let mut prev_stack_id = 0u32;
     for event in events {
-        bytes.push(0b1000_0111); // metadata id, capture thread + sequence, thread, payload size
+        let stack_flag = u8::from(event.stack_id != prev_stack_id) << 3;
+        bytes.push(0b1000_0111 | stack_flag); // metadata id, capture thread + sequence, thread, [stack], payload size
         varint(&mut bytes, event.metadata_id.into());
         varint(
             &mut bytes,
@@ -138,10 +143,27 @@ pub(crate) fn event_block(events: &[TestEvent]) -> Vec<u8> {
         varint(&mut bytes, event.capture_thread);
         varint(&mut bytes, 0); // processor
         varint(&mut bytes, event.thread);
+        if event.stack_id != prev_stack_id {
+            varint(&mut bytes, event.stack_id.into());
+        }
+        prev_stack_id = event.stack_id;
         varint(&mut bytes, event.timestamp - timestamp);
         varint(&mut bytes, event.payload.len() as u64);
         bytes.extend_from_slice(&event.payload);
         (sequence, timestamp) = (event.sequence, event.timestamp);
+    }
+    bytes
+}
+
+/// StackBlock payload: first id, count, then per stack a byte size and u64 frames.
+pub(crate) fn stack_block(first_id: u32, stacks: &[&[u64]]) -> Vec<u8> {
+    let mut bytes = first_id.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&(stacks.len() as u32).to_le_bytes());
+    for stack in stacks {
+        bytes.extend_from_slice(&((stack.len() * 8) as u32).to_le_bytes());
+        for frame in *stack {
+            bytes.extend_from_slice(&frame.to_le_bytes());
+        }
     }
     bytes
 }

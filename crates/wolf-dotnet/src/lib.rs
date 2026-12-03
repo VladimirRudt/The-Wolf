@@ -12,6 +12,7 @@
 //! correlation: [`decode_counter`] yields one [`EcEvent`] per sample, and [`EcSeries`]
 //! maps it to the catalogue's timer series.
 
+mod alloc;
 mod capture;
 mod contract;
 mod correlator;
@@ -22,8 +23,12 @@ mod gc_events;
 mod gen_zero_summary;
 mod heap_dump;
 
+pub use alloc::{
+    AllocAggregator, AllocEvent, AllocRow, AllocTick, MethodLoad, ResolvedAlloc, SymbolTable,
+    decode_alloc_event,
+};
 pub use capture::{CaptureFault, CaptureItem, HeapDumpCapture};
-pub use contract::{ContractMapper, DotnetTelemetry, EcSeries, GcSeries, GcSeriesIds};
+pub use contract::{ContractMapper, DotnetTelemetry, EcSeries, GC_EVENT, GEN0_SUMMARY_EVENT, GcSeries, GcSeriesIds};
 pub use correlator::{CorrelatorStats, GcCorrelator};
 pub use ec_events::{CounterType, EcEvent, EcString, EcStringPool, decode_counter};
 pub use events_decoding::Decoded;

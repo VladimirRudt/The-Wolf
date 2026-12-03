@@ -26,6 +26,23 @@ pub fn telemetry_session_config() -> SessionConfig {
     ])
 }
 
+/// The allocation-sampling session (P3-2): `GCAllocationTick` needs the GC keyword at
+/// Verbose; `Jit` at Verbose names methods JITted during the session. Stacks are on
+/// (`request_stackwalk`), so every tick carries its call stack; `request_rundown` makes
+/// the runtime describe already-JITted methods when the session stops (the rundown
+/// events stream in after the stop — keep reading until EOF).
+pub fn alloc_session_config() -> SessionConfig {
+    const GC_AND_JIT_KEYWORDS: u64 = 0x11;
+    let mut config = SessionConfig::new(vec![Provider::new(
+        "Microsoft-Windows-DotNETRuntime",
+        GC_AND_JIT_KEYWORDS,
+        EventLevel::Verbose,
+    )]);
+    config.request_stackwalk = true;
+    config.request_rundown = true;
+    config
+}
+
 /// The heap-dump session (`docs/collector-dotnet.md` §6.2): `GCHeapSnapshot` keywords at
 /// Verbose, which induce a full GC and stream the heap walk. `dotnet-gcdump` uses a
 /// 1024 MB runtime buffer; the pause delays our reads, so we match it. No rundown, no

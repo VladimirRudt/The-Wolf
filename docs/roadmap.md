@@ -55,28 +55,26 @@ Phased plan. Each task is sized to be implemented in one focused session (human 
 
 **Milestone 2:** manual leak investigation end to end from the CLI.
 
-## Phase 3 — Rules, situation, allocations
+## Phase 3 — Situation and allocations
 
 | ID | Task | Done when |
 |---|---|---|
-| P3-1 | Rules engine: rule definitions (config file), evaluation over recent telemetry, `rule.fired` markers | Unit tests with synthetic series |
-| P3-2 | Rule actions: send commands (e.g. two snapshots N minutes apart) | Reference scenario captures two briefcases automatically |
-| P3-3 | Built-in rules: gen2 growth not reclaimed, LOH churn, high GC pause, high time-in-GC, process grows while GC heap flat (native leak), near container limit | Each rule fires on its sample app and stays quiet on `SteadyAllocator` |
-| P3-4 | `wolf situation`: report from telemetry + rules + latest analysis | Readable report for each sample app |
-| P3-5 | Allocation sampling (GCAllocationTick, Verbose level) with stacks; aggregation by (type, stack); symbol resolution via method load/rundown events | Top allocating types/stacks match PerfView for the same run |
-| P3-6 | gen0/LOH high-frequency reconstruction → in-memory ring buffer | Live chart smooth between GCs |
-| P3-7 | `wolf allocs`: top types, top stacks; folded-stack output for flame graphs (`inferno`) | Flame graph renders for `SteadyAllocator` |
+| ✅ P3-1 | `wolf situation`: report from telemetry + latest analysis | Readable report for each sample app |
+| ✅ P3-2 | Allocation sampling (GCAllocationTick, Verbose level) with stacks; aggregation by (type, stack); symbol resolution via method load/rundown events | Top allocating types/stacks match PerfView for the same run |
+| P3-3 | gen0/LOH high-frequency reconstruction → in-memory ring buffer | Live chart smooth between GCs |
 
-## Phase 4 — MCP server and app
+> P3-3 partial: the ring buffer exists and `mrwolf allocs` prints the per-second gen0/LOH reconstruction; feeding it into the live `watch` chart is not done (it would put the heavyweight Verbose + stackwalk session on the always-on telemetry path).
+| ✅ P3-4 | `wolf allocs`: top types, top stacks; folded-stack output for flame graphs (`inferno`) | Flame graph renders for `SteadyAllocator` |
+
+## Phase 4 — MCP server
 
 | ID | Task | Done when |
 |---|---|---|
-| P4-1 | MCP server skeleton (Rust) with read-only tools: `list_targets`, `list_markers`, `get_series` (with server-side downsampling), `list_events` | Tools callable from an MCP client |
-| P4-2 | Analysis tools: `snapshot_summary`, `top_types`, `top_dominators`, `diff_snapshots`, `path_to_root`, `situation` | Reference scenario answered by an LLM using only these tools |
-| P4-3 | Action tools with guardrails: `take_snapshot` (rate-limited, confirmation for production targets) | Limits enforced server-side and by collector |
-| P4-4 | MCP app: live stacked memory chart (gen0/1/2/LOH/POH + unmanaged + process total), GC and rule markers | Chart matches the model in `architecture.md` §5 |
-| P4-5 | Tool output budgets: every tool returns small, summarized results; truncation with "more available" hints | No tool returns > a few KB by default |
-| P4-6 | Privacy: no string contents in any tool output | Review + test |
+| ✅ P4-1 | MCP server skeleton (Rust) with read-only tools: `list_targets`, `list_markers`, `get_series` (with server-side downsampling), `list_events` | Tools callable from an MCP client |
+| ✅ P4-2 | Analysis tools: `snapshot_summary`, `top_types`, `top_dominators`, `diff_snapshots`, `path_to_root`, `situation` | Reference scenario answered by an LLM using only these tools |
+| ✅ P4-3 | Action tools with guardrails: `take_snapshot` (rate-limited, confirmation for production targets) | Limits enforced server-side and by collector |
+| ✅ P4-4 | Tool output budgets: every tool returns small, summarized results; truncation with "more available" hints | No tool returns > a few KB by default |
+| ✅ P4-5 | Privacy: no string contents in any tool output | Review + test |
 
 **Milestone 3:** the reference scenario is investigated by an LLM in chat.
 
@@ -96,5 +94,4 @@ Phased plan. Each task is sized to be implemented in one focused session (human 
 
 - ~~Exact `.nettrace` version(s) to support first~~ — answered: NetTrace v4 framing + v5 metadata tags, written by every runtime .NET 6 → main; no runtime writes v6 (`collector-dotnet.md` §3.1).
 - ~~Whether EventPipe heap dumps provide per-object generation; if not, how to derive it~~ — answered: not per object; derive from `GCGenerationRange` address ranges, which require adding `GCHeapSurvivalAndMovement` (`0x400000`) to the snapshot keywords (`collector-dotnet.md` §6.2).
-- Rule configuration format (TOML/YAML).
-- UI tech for the MCP app chart.
+- ~~Rule configuration format (TOML/YAML)~~ — dropped: Phase 3 has no rules engine.

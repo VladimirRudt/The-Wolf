@@ -1,0 +1,26 @@
+[package]
+name = "wolf-mcp"
+description = "Mr. Wolf MCP server: stdio JSON-RPC, read-only telemetry and analysis tools, guarded heap snapshots."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "signal", "sync", "time"] }
+wolf-analysis.workspace = true
+wolf-briefcase.workspace = true
+wolf-contract.workspace = true
+wolf-dotnet.workspace = true
+wolf-host.workspace = true
+wolf-storage.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

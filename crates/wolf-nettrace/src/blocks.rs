@@ -33,6 +33,9 @@ pub struct Event<'a> {
     pub timestamp: i64,
     /// Raw payload; its layout is given by `metadata` (provider, id, version).
     pub payload: &'a [u8],
+    /// The call stack as instruction pointers, empty when the session records no
+    /// stacks (`SessionConfig::request_stackwalk` off, or the event has none).
+    pub stack: &'a [u64],
     pub trace: &'a TraceInfo,
 }
 
@@ -78,6 +81,8 @@ struct BlobHeader {
     capture_thread_id: u64,
     thread_id: u64,
     timestamp: i64,
+    /// 0 = no stack; otherwise an id defined by a StackBlock.
+    stack_id: u32,
     payload_size: u32,
 }
 
@@ -102,7 +107,7 @@ impl BlobHeader {
             self.thread_id = cursor.varint_u64()?;
         }
         if flags & flags::STACK_ID != 0 {
-            let _stack_id = cursor.varint_u32()?;
+            self.stack_id = cursor.varint_u32()?;
         }
         // Delta-encoded; QPC values fit in i64, so the cast just reinterprets.
         self.timestamp = self.timestamp.wrapping_add(cursor.varint_u64()? as i64);
@@ -151,6 +156,7 @@ pub(crate) fn event_block<'a>(
     payload: &'a [u8],
     trace: &'a TraceInfo,
     metadata: &'a HashMap<u32, EventMetadata>,
+    stacks: &'a HashMap<u32, Box<[u64]>>,
     sequences: &mut SequenceTracker,
     stats: &mut Stats,
     on_event: &mut impl FnMut(Event<'_>),
@@ -163,14 +169,42 @@ pub(crate) fn event_block<'a>(
             return;
         };
         stats.events += 1;
+        let stack = stacks
+            .get(&header.stack_id)
+            .map_or(&[][..], |frames| &frames[..]);
         on_event(Event {
             metadata,
             thread_id: header.thread_id,
             timestamp: header.timestamp,
             payload: blob,
+            stack,
             trace,
         });
     })
+}
+
+/// Adds the stacks of a StackBlock (NetTrace v5: first id, count, then per stack a byte
+/// size and that many bytes of u64 instruction pointers). Ids are global across the
+/// stream: a block's entries get `first_id .. first_id + count`.
+pub(crate) fn stack_block(
+    payload: &[u8],
+    stacks: &mut HashMap<u32, Box<[u64]>>,
+) -> Result<(), Malformed> {
+    let mut cursor = ByteCursor::new(payload);
+    let first_id = cursor.u32()?;
+    let count = cursor.u32()?;
+    for i in 0..count {
+        let byte_size = cursor.u32()? as usize;
+        if byte_size % 8 != 0 || byte_size > cursor.remaining() {
+            return Err(Malformed("stack byte size"));
+        }
+        let mut frames = Vec::with_capacity(byte_size / 8);
+        for _ in 0..byte_size / 8 {
+            frames.push(cursor.u64()?);
+        }
+        stacks.insert(first_id.wrapping_add(i), frames.into_boxed_slice());
+    }
+    Ok(())
 }
 
 /// Adds the records of a MetadataBlock. A malformed record is skipped and counted; events

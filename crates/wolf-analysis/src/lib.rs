@@ -13,6 +13,7 @@ mod dominators;
 mod graph;
 mod parents;
 mod path;
+mod situation;
 #[cfg(test)]
 pub(crate) mod testutil;
 mod types;
@@ -23,4 +24,7 @@ pub use dominators::{Dominators, dominators};
 pub use graph::{ReverseGraph, reverse_graph};
 pub use parents::bfs_parents;
 pub use path::{PathStep, RootPath, path_to_root};
+pub use situation::{
+    ActivityFact, GcFact, HeapFact, ProcessFact, SituationInput, SnapshotFact, TypeFact, situation,
+};
 pub use types::{TypeStats, type_stats};

@@ -49,6 +49,18 @@ pub struct SnapshotTypeRow {
     pub retained_bytes: Option<u64>,
 }
 
+/// One row of the series catalogue: which metric a series id carries, for which target.
+/// `labels` is the descriptor's label map as stored (JSON text).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeriesRow {
+    pub id: SeriesId,
+    pub target: TargetId,
+    pub metric: String,
+    /// Label map serialized as JSON (e.g. `{"generation":"gen2"}`), `{}` when label-less.
+    pub labels: String,
+    pub unit: String,
+}
+
 /// How much of the host machine the embedded engine may use. DuckDB's own defaults are
 /// one thread per core and ~80% of RAM — right for an analytics workstation, wrong for a
 /// collector that must not disturb the processes it watches. The defaults are small on

@@ -54,7 +54,7 @@ Providers:
 |---|---|---|---|
 | `Microsoft-Windows-DotNETRuntime` | GC (`0x1`) | Informational (4) | GCStart, GCEnd, GCHeapStats, GCGlobalHeapHistory, GCSuspendEEBegin, GCRestartEEEnd (§3.2) |
 | `System.Runtime` (EventCounters) | — | Informational | Counters; filter arg `EventCounterIntervalSec=1` (configurable) |
-| *(phase 3)* `Microsoft-Windows-DotNETRuntime` | GC (`0x1`) | Verbose (5) | adds GCAllocationTick |
+| *(phase 3, `mrwolf allocs`)* `Microsoft-Windows-DotNETRuntime` | GC (`0x1`) + Jit (`0x10`) | Verbose (5) | GCAllocationTick + MethodLoadVerbose; session also sets `requestStackwalk` and `requestRundown` (rundown `MethodDCStopVerbose` id 144 arrives after the stop and names already-JITted methods) |
 
 *(verify)* On .NET 9+, runtime metrics are also published via `System.Diagnostics.Metrics` (meter `System.Runtime`) with new names; EventCounters remain available. Start with EventCounters; keep an abstraction so the metrics source can switch.
 
@@ -66,7 +66,7 @@ Providers:
 - **Implemented in `wolf-nettrace` (P1-3), verified against the runtime writer (`ep-block.c`) and TraceEvent's reader:**
   - Event and metadata blocks always use header compression on NetTrace v4 (`ep-block.c`); an uncompressed block is skipped and counted.
   - Compressed sequence number: `+= delta + 1` when the capture-thread flag is set, else `+= 1` for non-metadata events (TraceEvent `ReadFromFormatV4`).
-  - StackBlocks are framed and skipped: stacks are only recorded with stackwalk on (allocation sampling, P3-5).
+  - StackBlocks are parsed into a per-session stack table (global stack ids from the block's first id + count); events carry their resolved frames. Needed only with stackwalk on (allocation sampling, P3-2).
   - Unknown block types, block versions above 2, and malformed block contents are skipped and counted; only broken framing ends the stream.
 - **Privacy:** every session contains the runtime's `ProcessInfo` event (provider `Microsoft-DotNETCore-EventPipe`) with the target's **full command line**, which may contain user paths and secrets. The collector does not store it; golden recordings are scrubbed (same-length replacement keeps the stream valid) before committing.
 - **Golden tests:** `tools/TraceCheck` (C#, TraceEvent 4.0.0, dynamic parser only so event ids stay raw) writes `testdata/nettrace/<name>.expected.txt`; `crates/wolf-nettrace/tests/golden.rs` parses every recording at several read sizes and must produce identical lines. Run TraceCheck manually when adding a recording (not in CI).
@@ -143,10 +143,10 @@ Rules (event on thread T):
 From counters every interval: total managed heap (includes allocations since last GC), GC committed bytes, fragmentation, allocation rate, GC counts, time in GC, working set *(verify exact counter names: e.g. `gc-heap-size`, `gc-committed`, `gc-fragmentation`, `alloc-rate`, `working-set`, `time-in-gc`)*.
 
 ### 3.4 High-frequency reconstruction (phase 3)
-Using `GCAllocationTick` (~every 100 KB allocated; includes allocation kind small/large and amount *(verify)*):
+Using `GCAllocationTick` (~every 100 KB allocated per thread; `AllocationAmount64` and `AllocationKind` 0=small/1=large, plus the inline type name — verified against .NET 10):
 - `gen0_estimate = gen0_after_last_gc + Σ small ticks since last GC`
 - `loh_estimate = loh_after_last_gc + Σ large ticks since last GC`
-Push estimates to the live ring buffer; store full resolution only briefly.
+Push estimates to the live ring buffer; store full resolution only briefly. Implemented in `wolf-host::AllocRing` and shown by `mrwolf allocs` (per-second gen0/LOH sampled bytes); the `watch` chart does not read it yet (the sampling session is Verbose + stackwalk, too heavy for the always-on telemetry path).
 
 ---
 

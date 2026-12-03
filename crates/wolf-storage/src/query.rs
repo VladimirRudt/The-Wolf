@@ -121,6 +121,38 @@ impl QueryStore {
         Ok(events)
     }
 
+    /// Every series the store knows, target then metric order. `labels` comes back as
+    /// stored (JSON text); consumers that only display it need not parse it.
+    pub fn series(&self) -> Result<Vec<crate::SeriesRow>> {
+        let rows = self.query(
+            &format!(
+                "SELECT id, target, metric, labels, unit FROM {STORAGE}.series
+                 ORDER BY target, metric"
+            ),
+            Vec::new(),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for (id, target, metric, labels, unit) in rows {
+            out.push(crate::SeriesRow {
+                id: SeriesId(id as u64),
+                target: parse_target(&target)?,
+                metric,
+                labels,
+                unit,
+            });
+        }
+        Ok(out)
+    }
+
     /// The artifact index, newest first. A store file from before schema v2 has no
     /// `artifacts` table: empty, not an error.
     pub fn artifacts(&self) -> Result<Vec<ArtifactRow>> {
