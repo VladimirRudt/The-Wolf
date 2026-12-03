@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use wolf_contract::Timestamp;
+use wolf_contract::{Command, CommandId, CommandStatus, TargetId, Timestamp};
 use wolf_ipc::{DiagnosticsClient, SessionId};
 use wolf_storage::{STORAGE_FILE, Store};
 
@@ -23,6 +23,7 @@ use crate::attach::{Attached, attach, target_id, telemetry_session_config};
 use crate::producers::session::{SessionTarget, TargetFlags, run_session};
 use crate::producers::{SessionStats, SessionStatsSnapshot};
 use crate::sampler::{ProcessIn, ProcessTarget, Sampler};
+use crate::snapshot::{SnapshotLimits, SnapshotManager, unknown_types_warning};
 use crate::stats::{HostStats, HostStatsSnapshot};
 use crate::telemetry::SelfTelemetry;
 use crate::watch::Watch;
@@ -87,6 +88,87 @@ struct TargetCtx {
     flags: TargetFlags,
     stats: Arc<SessionStats>,
     source: JoinHandle<()>,
+}
+
+/// Heap-snapshot triggers from the watch view's `s` key: one shared manager so the
+/// §6.1 safety limits police every trigger, the tokio handle for IPC, and the artifact
+/// directory. Each capture runs on its own thread (it blocks for seconds); the view
+/// polls the returned channel for the one-line result, and the lifecycle events go to
+/// the writer like the snapshot CLI's `--db` path does.
+pub(crate) struct Captures {
+    manager: std::sync::Arc<std::sync::Mutex<SnapshotManager>>,
+    handle: tokio::runtime::Handle,
+    out_dir: PathBuf,
+    writer_tx: SyncSender<StoreOp>,
+}
+
+impl Captures {
+    /// Starts one capture of `target`; the channel yields the result line exactly once.
+    pub(crate) fn start(&self, target: TargetId) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel();
+        let pid = target.pid();
+        let manager = std::sync::Arc::clone(&self.manager);
+        let handle = self.handle.clone();
+        let out_dir = self.out_dir.clone();
+        let writer_tx = self.writer_tx.clone();
+        let command = Command {
+            command_id: CommandId(format!("tui-{}", Timestamp::now().as_nanos())),
+            target,
+            name: wolf_dotnet::COMMAND_HEAP_SNAPSHOT.to_owned(),
+            reason: "tui snapshot".to_owned(),
+            params: Default::default(),
+        };
+        let fallback = tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("wolf-snapshot-tui-{pid}"))
+            .spawn(move || {
+                let report = manager
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .execute(&command, pid, &out_dir, &handle);
+                for event in &report.events {
+                    let _ = writer_tx.send(StoreOp::Event(event.clone()));
+                }
+                let _ = tx.send(describe(&report, pid, &out_dir));
+            });
+        if let Err(error) = spawned {
+            let _ = fallback.send(format!("could not start the capture thread: {error}"));
+        }
+        rx
+    }
+}
+
+/// The result line for the panel, with the artifact path and the type-loss warning.
+fn describe(report: &crate::SnapshotReport, pid: u32, out_dir: &PathBuf) -> String {
+    match report.result.status {
+        CommandStatus::Done => {
+            let artifact = report.artifact.as_ref().expect("done carries the row");
+            let mut line = format!(
+                "snapshot of {pid}: {} objects, pause {:.1} ms\n{}",
+                artifact.objects,
+                artifact.pause_ms,
+                out_dir.join(&artifact.path).display(),
+            );
+            if let Some(warning) = unknown_types_warning(report) {
+                line.push_str(&format!("\nwarning: {warning}"));
+            }
+            line
+        }
+        CommandStatus::Rejected | CommandStatus::Failed => {
+            let status = match report.result.status {
+                CommandStatus::Rejected => "rejected",
+                _ => "failed",
+            };
+            format!(
+                "snapshot {status}: {}",
+                report
+                    .result
+                    .message
+                    .as_deref()
+                    .unwrap_or("no reason given")
+            )
+        }
+    }
 }
 
 /// Attaches, collects, and shuts down. Blocks until every target detaches or ctrl-c.
@@ -170,6 +252,17 @@ pub fn run(config: &HostConfig) -> Result<HostReport> {
         return Err(Error::NoTargets);
     }
 
+    // The watch view's snapshot trigger (the `s` key): captures block for seconds, so
+    // each runs on its own thread; the shared manager polices the §6.1 limits.
+    let captures = config.watch.then(|| Captures {
+        manager: std::sync::Arc::new(std::sync::Mutex::new(SnapshotManager::new(
+            SnapshotLimits::default(),
+        ))),
+        handle: handle.clone(),
+        out_dir: std::env::temp_dir(),
+        writer_tx: writer_tx.clone(),
+    });
+
     supervise(
         config,
         &stats,
@@ -182,6 +275,7 @@ pub fn run(config: &HostConfig) -> Result<HostReport> {
         &self_tx,
         watch.as_deref(),
         &writer_tx,
+        captures.as_ref(),
     );
 
     // Session threads are done (supervise waits for them). End the sampler, then drop
@@ -327,6 +421,7 @@ fn supervise(
     self_tx: &SyncSender<StoreOp>,
     watch: Option<&Watch>,
     store_input: &SyncSender<StoreOp>,
+    captures: Option<&Captures>,
 ) {
     /// Frame cadence of the watch view; the report line cadence stays `report_interval`.
     const FRAME: Duration = Duration::from_millis(500);
@@ -354,7 +449,7 @@ fn supervise(
         if let (Some(view), Some(view_state), Some(watch)) =
             (view.as_mut(), view_state.as_mut(), watch)
         {
-            view_state.handle_input(watch, store_input, shutdown);
+            view_state.handle_input(watch, store_input, shutdown, captures);
             if now >= next_frame {
                 view.draw(watch, view_state);
                 next_frame = now + FRAME;
@@ -432,5 +527,103 @@ fn stop_sessions(ctxs: &[TargetCtx], handle: &tokio::runtime::Handle) {
         if let Err(error) = handle.block_on(ctx.client.stop_session(ctx.session_id)) {
             eprintln!("mrwolf: pid {}: stop_session failed: {error}", ctx.pid);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wolf_contract::{ArtifactRef, CommandResult, Event};
+    use wolf_dotnet::{EVENT_SNAPSHOT_FINISHED, EVENT_SNAPSHOT_STARTED};
+
+    fn report(
+        status: CommandStatus,
+        message: Option<String>,
+        events: Vec<Event>,
+        with_artifact: bool,
+    ) -> crate::SnapshotReport {
+        crate::SnapshotReport {
+            result: CommandResult {
+                command_id: CommandId("c-1".into()),
+                status,
+                artifact: with_artifact.then(|| ArtifactRef {
+                    kind: "briefcase".to_owned(),
+                    path: "h_42_x.briefcase".to_owned(),
+                }),
+                message,
+            },
+            events,
+            artifact: with_artifact.then(|| wolf_storage::ArtifactRow {
+                path: "h_42_x.briefcase".to_owned(),
+                kind: "briefcase".to_owned(),
+                target: "pid:42.1@h".parse().expect("target"),
+                ts: Timestamp::now(),
+                command_id: Some("c-1".to_owned()),
+                reason: "test".to_owned(),
+                size_bytes: 1_000,
+                objects: 1_000,
+                pause_ms: 12.5,
+            }),
+        }
+    }
+
+    fn snapshot_events(objects: u64, unknown: u64) -> Vec<Event> {
+        let event = |kind: &str, data: serde_json::Value| Event {
+            ts: Timestamp::now(),
+            target: "pid:42.1@h".parse().expect("target"),
+            kind: kind.to_owned(),
+            data: data.as_object().expect("object").clone(),
+        };
+        vec![
+            event(EVENT_SNAPSHOT_STARTED, serde_json::json!({})),
+            event(
+                EVENT_SNAPSHOT_FINISHED,
+                serde_json::json!({ "objects": objects, "unknown_types": unknown }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn describe_done_shows_counts_path_and_the_type_warning() {
+        let report = report(
+            CommandStatus::Done,
+            None,
+            snapshot_events(1_000, 950),
+            true,
+        );
+        let line = describe(&report, 42, &std::path::PathBuf::from("/tmp"));
+        assert!(line.contains("1000 objects"));
+        assert!(line.contains("h_42_x.briefcase"));
+        assert!(line.contains("warning: 950 of 1000 objects have unknown types"));
+    }
+
+    #[test]
+    fn describe_done_without_losses_has_no_warning() {
+        let report = report(CommandStatus::Done, None, snapshot_events(1_000, 0), true);
+        assert!(!describe(&report, 42, &std::path::PathBuf::from("/tmp")).contains("warning"));
+    }
+
+    #[test]
+    fn describe_rejected_and_failed_show_the_reason() {
+        let rejected = report(
+            CommandStatus::Rejected,
+            Some("min_interval_s not elapsed (10 s left)".into()),
+            Vec::new(),
+            false,
+        );
+        assert_eq!(
+            describe(&rejected, 42, &std::path::PathBuf::from("/tmp")),
+            "snapshot rejected: min_interval_s not elapsed (10 s left)"
+        );
+        let failed = report(
+            CommandStatus::Failed,
+            Some("block gap in the dump stream".into()),
+            Vec::new(),
+            false,
+        );
+        assert_eq!(
+            describe(&failed, 42, &std::path::PathBuf::from("/tmp")),
+            "snapshot failed: block gap in the dump stream"
+        );
     }
 }

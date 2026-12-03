@@ -270,6 +270,9 @@ fn assemble(raw: &Raw, info: &BuildInfo) -> (BuildStats, Vec<(u32, u32, Vec<u8>)
     let mut obj_size: Vec<u32> = Vec::with_capacity(n);
     let mut obj_address: Vec<u64> = Vec::with_capacity(n);
     let mut size_overflow: Vec<(u32, u64)> = Vec::new();
+    // Placeholders are appended after the named types, so an index at or past this
+    // boundary means the node's type was never named by a `BulkType` event.
+    let named_types = type_index.len() as u32;
     let mut unknown_type_objects = 0u64;
     let mut heap_bytes = 0u64;
     for node in &nodes {
@@ -278,7 +281,6 @@ fn assemble(raw: &Raw, info: &BuildInfo) -> (BuildStats, Vec<(u32, u32, Vec<u8>)
         let type_ix = match type_index.get(&node.type_id) {
             Some(&ix) => ix,
             None => {
-                unknown_type_objects += 1;
                 let ix = type_names.len() as u32;
                 type_index.insert(node.type_id, ix);
                 type_names.push(format!("!unknown:{:#x}", node.type_id));
@@ -286,6 +288,9 @@ fn assemble(raw: &Raw, info: &BuildInfo) -> (BuildStats, Vec<(u32, u32, Vec<u8>)
                 ix
             }
         };
+        if type_ix >= named_types {
+            unknown_type_objects += 1;
+        }
         obj_type.push(type_ix);
         if node.size >= u64::from(SIZE_OVERFLOW) {
             size_overflow.push((obj_size.len() as u32, node.size));
@@ -813,32 +818,45 @@ mod tests {
         spool
             .write(&SpoolRecord::Nodes {
                 index: 0,
-                rows: vec![SpoolNode {
-                    address: 0x1000,
-                    size: u64::from(u32::MAX) + 5,
-                    type_id: 0x999, // never named by a BulkType event
-                    edge_count: 0,
-                }],
+                rows: vec![
+                    SpoolNode {
+                        address: 0x1000,
+                        size: u64::from(u32::MAX) + 5,
+                        type_id: 0x999, // never named by a BulkType event
+                        edge_count: 0,
+                    },
+                    // Same unnamed type: the object count grows, the placeholder is shared.
+                    SpoolNode {
+                        address: 0x2000,
+                        size: 24,
+                        type_id: 0x999,
+                        edge_count: 0,
+                    },
+                ],
             })
             .expect("nodes");
         spool.finish().expect("finish");
 
         let out = dir.path().join("t.briefcase");
         let stats = build_briefcase(&spool_path, &out, &info()).expect("build");
-        assert_eq!(stats.unknown_type_objects, 1);
+        assert_eq!(stats.unknown_type_objects, 2);
         assert_eq!(stats.types, 1); // the placeholder
 
         let bytes = std::fs::read(&out).expect("read");
         let view = FileView::parse(&bytes);
-        assert_eq!(view.u32s(SECTION_OBJ_SIZE), vec![u32::MAX]);
+        assert_eq!(view.u32s(SECTION_OBJ_SIZE), vec![u32::MAX, 24]);
         let overflow = view.section(SECTION_SIZE_OVERFLOW);
         assert_eq!(overflow.len(), 16);
         assert_eq!(u32_at(overflow, 0), 0); // object index
         assert_eq!(u64_at(overflow, 8), u64::from(u32::MAX) + 5);
         let obj_type = view.u32s(SECTION_OBJ_TYPE);
         assert_eq!(view.type_name(obj_type[0] as usize), "!unknown:0x999");
+        assert_eq!(obj_type[0], obj_type[1]);
         // No generation ranges were captured: everything is unknown.
-        assert_eq!(view.section(SECTION_OBJ_GENERATION), &[GENERATION_UNKNOWN]);
+        assert_eq!(
+            view.section(SECTION_OBJ_GENERATION),
+            &[GENERATION_UNKNOWN, GENERATION_UNKNOWN]
+        );
     }
 
     #[test]

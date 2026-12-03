@@ -173,7 +173,7 @@ Events:
 |---|---|
 | `dotnet.gc` | gc_number, generation, reason, type, pause_ms, duration_ms, compacting |
 | `dotnet.gc.gen0.summary` | count, total_pause_ms, max_pause_ms |
-| `dotnet.snapshot.started` / `.finished` / `.failed` | command_id, artifact, objects, size, pause_ms, error |
+| `dotnet.snapshot.started` / `.finished` / `.failed` | command_id, artifact, objects, size, pause_ms, unknown_types, error |
 | `target.attached` / `target.detached` | metadata / reason |
 | `session.started` / `session.lost` | session kind, reason |
 
@@ -212,7 +212,11 @@ The .NET collector reports `{ name: "dotnet", commands: ["heap_snapshot"] }` (`a
 ### 6.2 Capture (EventPipe heap dump, same approach as `dotnet-gcdump`)
 Verified against `EventPipeDotNetHeapDumper.cs` / `DotNetHeapDumpGraphReader.cs` (dotnet/diagnostics), `ClrEtwAll.man` (dotnet/runtime) and `ClrTraceEventParser.cs` (TraceEvent).
 
-0. **Type-table flush first**: open a short session with `Microsoft-DotNETCore-SampleProfiler` (Informational), wait for the first event, close it. This makes the runtime flush its type table so `BulkType` events carry complete names.
+0. **Type-hash flush first**: open a short session with `Microsoft-DotNETCore-SampleProfiler` (Informational, parity with `EventPipeDotNetHeapDumper`) **and the runtime provider at keywords 0**, wait for the first event, close it.
+
+   The runtime names each type at most once per process while the runtime provider's `Type` keyword (`0x80000`) is on: every named type lands in a process-global "already logged" hash, and the dump walk's `BulkType` events cover only types not yet in it (`LogTypeAndParametersIfNecessary`, `eventtrace_gcheap.cpp`). The hash is cleared only when a runtime-provider enable/disable callback observes the aggregate without `Type` — which never happens while any other session keeps the provider enabled, including our own telemetry session. Left alone, that means **only the first snapshot of a watched target has type names**; every later one is nameless. The keywords-0 enable forces that callback before the dump session starts, so the walk re-names everything.
+
+   One case is irreducible: a concurrent session that holds the `Type` keyword (dotnet-trace's default profiles, Visual Studio diagnostics, a parallel gcdump) keeps the hash populated no matter what we do — `dotnet-gcdump` on the same process shows `UNKNOWN` identically. The loss is counted in `unknown_type_objects` (build metadata), carried as `unknown_types` in `dotnet.snapshot.finished`, and the CLI warns above 1% of objects; the remedy is to close the other session and recapture.
 1. Open a **second, separate** EventPipe session: provider `Microsoft-Windows-DotNETRuntime`, level Verbose, keywords `GCHeapSnapshot = GC | GCHeapCollect | GCHeapDump | GCHeapAndTypeNames | Type` = `0x1980001`; `GCHeapCollect` is what induces the full GC. Add `GCHeapSurvivalAndMovement` (`0x400000`) to also receive `GCGenerationRange` (generation address ranges → per-object generation in the briefcase). `dotnet-gcdump` asks for non-lossy ("Block") buffering on .NET 11+ and falls back to lossy otherwise; either way, `GCBulkNode`/`GCBulkEdge` block-`Index` continuity is the integrity check — a gap means a dropped block and a failed snapshot.
 2. Receive and spool to a temp file, without processing (event ids from `ClrEtwAll.man`):
    - `BulkType` (15) — type id → module id, flags (`TypeFlagsMap`: 0x1 Delegate, 0x2 Finalizable, 0x4 ExternallyImplementedCOMObject, 0x8 Array, 0x10 ModuleBaseAddress), UTF-16 name

@@ -53,7 +53,7 @@ pub use producers::{SessionStats, SessionStatsSnapshot};
 pub use sampler::{ProcessIn, ProcessTarget, Sampler};
 pub use snapshot::{
     CaptureSummary, SnapshotLimits, SnapshotManager, SnapshotOutcome, SnapshotReport,
-    capture_heap_dump,
+    capture_heap_dump, unknown_types_warning,
 };
 pub use stats::{HostStats, HostStatsSnapshot};
 pub use telemetry::SelfTelemetry;

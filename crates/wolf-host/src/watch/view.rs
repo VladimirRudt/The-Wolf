@@ -1,9 +1,10 @@
 //! The live view: ratatui charts and panels over the tapped [`Watch`] state, key handling,
 //! and the storage panel whose queries go through the writer ([`StoreOp::Query`]).
 //!
-//! Keys: `Tab` cycles the focused target, `t`/`e`/`p` run storage queries (targets,
-//! events, points), `↑`/`↓` scroll the panel, `q`/`Esc` stop. Rendering is a full redraw
-//! of a fixed layout; ratatui diffs it onto the terminal.
+//! Keys: `Tab` cycles the focused target, `s` captures a heap snapshot of it,
+//! `t`/`e`/`p` run storage queries (targets, events, points), `↑`/`↓` scroll the panel,
+//! `q`/`Esc` stop. Rendering is a full redraw of a fixed layout; ratatui diffs it onto
+//! the terminal.
 
 use std::io::{self, Stdout};
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use super::{
     ALLOC_RATE, COMMITTED, FRAGMENTATION, GENERATIONS, HEAP_SIZE, HEAP_TOTAL, HISTORY, PRIVATE,
     RSS, THREADS, TIME_IN_GC, TargetState, Watch, bytes, clock, uptime,
 };
+use crate::host::Captures;
 use crate::writer::{Query, QueryOp, QueryOutcome, QueryReply, StoreOp};
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -87,8 +89,26 @@ impl View {
     }
 
     pub(crate) fn draw(&mut self, watch: &Watch, view: &mut ViewState) {
+        drain_snapshot(&mut view.snapshot, &mut view.panel);
         drain_panel(&mut view.panel);
         let _ = self.terminal.draw(|frame| draw_frame(frame, watch, view));
+    }
+}
+
+/// One in-flight heap snapshot triggered from the view.
+#[derive(Debug)]
+struct SnapshotUi {
+    target: TargetId,
+    rx: Receiver<String>,
+}
+
+/// Collects the capture thread's result; renders it into the panel's lines when it is in.
+fn drain_snapshot(snapshot: &mut Option<SnapshotUi>, panel: &mut Panel) {
+    let Some(ui) = snapshot else { return };
+    if let Ok(text) = ui.rx.try_recv() {
+        panel.title = format!("snapshot of {}", ui.target);
+        panel.lines = text.lines().map(str::to_owned).collect();
+        *snapshot = None;
     }
 }
 
@@ -100,6 +120,8 @@ pub(crate) struct ViewState {
     /// Storage panel scroll offset in lines.
     scroll: u16,
     panel: Panel,
+    /// A snapshot triggered by `s`, until its result lands in the panel.
+    snapshot: Option<SnapshotUi>,
 }
 
 impl Default for ViewState {
@@ -108,6 +130,7 @@ impl Default for ViewState {
             focus: 0,
             scroll: 0,
             panel: Panel::idle(),
+            snapshot: None,
         }
     }
 }
@@ -119,6 +142,7 @@ impl ViewState {
         watch: &Watch,
         store_input: &SyncSender<StoreOp>,
         shutdown: &Arc<AtomicBool>,
+        captures: Option<&Captures>,
     ) {
         while event::poll(Duration::ZERO).unwrap_or(false) {
             let Ok(event::Event::Key(key)) = event::read() else {
@@ -139,6 +163,11 @@ impl ViewState {
                 KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
                 KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(10),
                 KeyCode::PageDown => self.scroll = self.scroll.saturating_add(10),
+                KeyCode::Char('s') => {
+                    if let Some(captures) = captures {
+                        self.start_snapshot(watch, captures);
+                    }
+                }
                 KeyCode::Char('t') => {
                     self.start_query(QueryOp::Targets, "targets".to_owned(), store_input);
                 }
@@ -178,6 +207,33 @@ impl ViewState {
 
     fn focused_target(&self, watch: &Watch) -> Option<TargetId> {
         watch.lock().targets.get(self.focus).cloned()
+    }
+
+    /// Starts one heap snapshot of the focused target; the result lands in the panel.
+    fn start_snapshot(&mut self, watch: &Watch, captures: &Captures) {
+        if self.snapshot.is_some() {
+            self.scroll = 0;
+            self.panel.title = "snapshot".to_owned();
+            self.panel.lines = vec![
+                "a snapshot is already running; wait for its result".to_owned(),
+            ];
+            return;
+        }
+        let Some(target) = self.focused_target(watch) else {
+            return;
+        };
+        let rx = captures.start(target.clone());
+        self.snapshot = Some(SnapshotUi {
+            target: target.clone(),
+            rx,
+        });
+        self.scroll = 0;
+        self.panel = Panel::idle();
+        self.panel.title = format!("snapshot of {target}");
+        self.panel.lines = vec![
+            "capturing a heap snapshot (induces a full GC on the target)…".to_owned(),
+            "the result lands here; lifecycle events land in the store".to_owned(),
+        ];
     }
 
     /// Posts one query to the writer; the panel collects the reply.
@@ -229,6 +285,7 @@ impl Panel {
             rx: None,
             lines: vec![
                 "run a query against the live store:".to_owned(),
+                "  s — heap snapshot of the focused target".to_owned(),
                 "  t — list targets".to_owned(),
                 "  e — events of the focused target (last hour)".to_owned(),
                 "  p — dotnet.heap.total points of the focused target (last hour)".to_owned(),
@@ -466,7 +523,7 @@ fn draw_frame(frame: &mut Frame, watch: &Watch, view: &mut ViewState) {
 
     frame.render_widget(
         Paragraph::new(Span::styled(
-            "Tab target · t targets · e events · p points · ↑/↓ scroll · q quit",
+            "Tab target · s snapshot · t targets · e events · p points · ↑/↓ scroll · q quit",
             label,
         )),
         chunks[4],
@@ -730,5 +787,24 @@ mod tests {
             range: Timestamp::from_nanos(0)..Timestamp::from_nanos(100),
         };
         assert!(finalize(&op, &[]).is_empty());
+    }
+
+    #[test]
+    fn drain_snapshot_moves_the_result_into_the_panel() {
+        let (tx, rx) = mpsc::channel();
+        let mut snapshot = Some(SnapshotUi {
+            target: target(),
+            rx,
+        });
+        let mut panel = Panel::idle();
+        // Nothing yet: the capture is still running.
+        drain_snapshot(&mut snapshot, &mut panel);
+        assert!(snapshot.is_some());
+
+        tx.send("snapshot of 42: 10 objects".to_owned()).expect("send");
+        drain_snapshot(&mut snapshot, &mut panel);
+        assert!(snapshot.is_none());
+        assert_eq!(panel.lines, vec!["snapshot of 42: 10 objects".to_owned()]);
+        assert!(panel.title.contains("snapshot"));
     }
 }

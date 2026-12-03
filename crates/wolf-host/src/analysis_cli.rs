@@ -374,6 +374,14 @@ fn print_summary(file: &Path, briefcase: &Briefcase) {
         metadata["pause_ms"].as_f64().unwrap_or(0.0),
         metadata["reason"].as_str().unwrap_or("?"),
     );
+    let unknown = metadata["unknown_type_objects"].as_u64().unwrap_or(0);
+    if unknown > 0 {
+        println!(
+            "warning: {unknown} objects have unknown types (!unknown:<methodtable>); \
+             another tracing session likely held the runtime's Type keyword during the \
+             capture — see docs/collector-dotnet.md §6.2"
+        );
+    }
 }
 
 fn print_type_rows<'a>(rows: impl Iterator<Item = &'a TypeStats>) {

@@ -383,7 +383,7 @@ pub struct SnapshotLimits {
 impl Default for SnapshotLimits {
     fn default() -> Self {
         Self {
-            min_interval: Duration::from_secs(300),
+            min_interval: Duration::from_secs(5),
             max_concurrent: 1,
             min_free_bytes: 1 << 30,
         }
@@ -402,6 +402,11 @@ pub struct CaptureSummary {
     pub objects: u64,
     pub edges: u64,
     pub roots: u64,
+    /// Objects whose type no `BulkType` event named. A large share here means another
+    /// tracing session held the runtime's Type keyword during the capture (the runtime
+    /// names each type once per process while that keyword is on), or the runtime shed
+    /// type events (`collector-dotnet.md` §6.2).
+    pub unknown_types: u64,
     pub gc_number: u32,
     pub pause_ns: i64,
 }
@@ -560,6 +565,7 @@ impl SnapshotManager {
                         "objects": summary.objects,
                         "size_mb": summary.heap_bytes as f64 / 1e6,
                         "pause_ms": pause_ms,
+                        "unknown_types": summary.unknown_types,
                     }),
                 ));
                 SnapshotReport {
@@ -606,6 +612,29 @@ impl SnapshotManager {
     }
 }
 
+/// Human-readable warning when a snapshot lost a significant share of its type names
+/// (`collector-dotnet.md` §6.2): the runtime names each type only once per process while
+/// the `Type` keyword is on, so a concurrent tracing session holding that keyword
+/// (dotnet-trace, Visual Studio diagnostics, ...) leaves the heap walk's types unnamed
+/// and the briefcase full of `!unknown` placeholders. `None` below 1% of objects.
+pub fn unknown_types_warning(report: &SnapshotReport) -> Option<String> {
+    let finished = report
+        .events
+        .iter()
+        .find(|event| event.kind == EVENT_SNAPSHOT_FINISHED)?;
+    let unknown = finished.data["unknown_types"].as_u64().unwrap_or(0);
+    let objects = finished.data["objects"].as_u64().unwrap_or(0);
+    if objects == 0 || unknown <= objects / 100 {
+        return None;
+    }
+    Some(format!(
+        "{unknown} of {objects} objects have unknown types ({:.0}%); another tracing \
+         session with the runtime's Type keyword was likely active during the capture — \
+         close it (dotnet-trace, VS diagnostics, ...) and recapture",
+        unknown as f64 / objects as f64 * 100.0,
+    ))
+}
+
 /// Capture + build for one command (the production `run` of [`SnapshotManager::execute`]):
 /// spool the heap dump, build the `.briefcase`, delete the spool. Errors arrive as text:
 /// they land in the `dotnet.snapshot.failed` event and the result message.
@@ -646,6 +675,7 @@ fn capture_and_build(
         objects: stats.objects,
         edges: stats.edges,
         roots: stats.roots,
+        unknown_types: stats.unknown_type_objects,
         gc_number: outcome.gc_number,
         pause_ns: outcome.pause_ns,
     })
@@ -674,6 +704,7 @@ mod tests {
             objects: 10_000,
             edges: 9_000,
             roots: 100,
+            unknown_types: 0,
             gc_number: 5,
             pause_ns: 20_000_000,
         }
@@ -804,6 +835,7 @@ mod tests {
         assert_eq!(report.events[1].data["objects"], 10_000);
         assert_eq!(report.events[1].data["pause_ms"], 20.0);
         assert_eq!(report.events[1].data["size_mb"], 100.0);
+        assert_eq!(report.events[1].data["unknown_types"], 0);
 
         let row = report.artifact.expect("artifact row");
         assert_eq!(row.path, artifact.path);

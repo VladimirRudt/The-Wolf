@@ -13,7 +13,9 @@ use std::process::ExitCode;
 use analysis_cli::Args;
 use wolf_contract::{Command, CommandId, CommandStatus, Timestamp};
 use wolf_dotnet::COMMAND_HEAP_SNAPSHOT;
-use wolf_host::{HostConfig, SnapshotLimits, SnapshotManager, SnapshotReport, run};
+use wolf_host::{
+    HostConfig, SnapshotLimits, SnapshotManager, SnapshotReport, run, unknown_types_warning,
+};
 use wolf_storage::{STORAGE_FILE, Storage, Store};
 
 fn main() -> ExitCode {
@@ -178,6 +180,9 @@ fn snapshot(mut args: Args) -> ExitCode {
                 out_dir.join(&artifact.path).display(),
                 artifact.size_bytes as f64 / 1e6,
             );
+            if let Some(warning) = unknown_types_warning(&report) {
+                eprintln!("mrwolf: warning: {warning}");
+            }
         }
         CommandStatus::Rejected | CommandStatus::Failed => {
             let status = match report.result.status {
@@ -240,7 +245,8 @@ fn usage() -> ExitCode {
          \x20       mrwolf path <file.briefcase> <type>\n\
          \n\
          watch         collect and show a live terminal view (charts, GC log, storage\n\
-         \x20             queries); without pids, pick targets interactively\n\
+         \x20             queries, `s` for a heap snapshot of the focused target);\n\
+         \x20             without pids, pick targets interactively\n\
          snapshot      take one heap snapshot and build its .briefcase (default dir:\n\
          \x20             temp); with --db, also record events and the artifact index\n\
          analyze       compute dominators, retained sizes and path-to-root parents;\n\

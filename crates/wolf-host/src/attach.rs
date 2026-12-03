@@ -40,15 +40,20 @@ pub fn heap_dump_session_config() -> SessionConfig {
     config
 }
 
-/// The pre-dump type-table flush (§6.2, step 0): the runtime flushes its type table when
-/// a session enables the sample profiler, so `BulkType` names are complete. One event is
-/// enough; close it immediately.
+/// The pre-dump type-table flush (§6.2, step 0): the runtime names each type only once
+/// per process while the `Type` keyword is on, and it forgets the names ("already
+/// logged" hash) only when a runtime-provider callback observes the keyword off — which
+/// never happens while another session (our own telemetry session included) keeps the
+/// provider enabled. So this session also enables the runtime provider with keywords 0:
+/// its enable callback sees the aggregate without `Type` and clears the hash, and the
+/// dump session's heap walk then names every type again. The sample profiler is kept
+/// for parity with `EventPipeDotNetHeapDumper`. One event is enough; close it
+/// immediately.
 pub fn type_flush_session_config() -> SessionConfig {
-    SessionConfig::new(vec![Provider::new(
-        TYPE_FLUSH_PROVIDER,
-        0,
-        EventLevel::Informational,
-    )])
+    SessionConfig::new(vec![
+        Provider::new(TYPE_FLUSH_PROVIDER, 0, EventLevel::Informational),
+        Provider::new(HEAP_DUMP_PROVIDER, 0, EventLevel::Informational),
+    ])
 }
 
 /// One attached target, before its session starts: everything the blocks and the host
