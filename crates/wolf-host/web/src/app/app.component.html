@@ -1,0 +1,113 @@
+<header>
+  <span class="logo">mr<span class="wolf">wolf</span> watch</span>
+  <span class="status" [class.lost]="!connected">
+    {{ connected ? 'up ' + fmtUptime() + ' · ' + targets.length + ' target(s)' : 'connection lost — is mrwolf still running?' }}
+  </span>
+  <div class="spacer"></div>
+  <button class="btn primary" (click)="openModal()">+ attach process</button>
+  <button class="btn danger" (click)="stop()">stop</button>
+</header>
+
+<div class="layout">
+  <aside>
+    <h4>Targets</h4>
+    <div class="empty" *ngIf="!targets.length">none yet — attach one</div>
+    <button
+      *ngFor="let t of targets"
+      class="target"
+      [class.active]="t.id === focused"
+      (click)="focus(t.id)">
+      <span class="pid"><span class="dot"></span><span class="id">{{ t.id }}</span></span>
+    </button>
+  </aside>
+
+  <main *ngIf="focusedTarget as t; else noTarget">
+    <div class="grid">
+      <div class="card">
+        <h3>GC heap</h3>
+        <app-chart [series]="t.heap"></app-chart>
+      </div>
+      <div class="card">
+        <h3>Process memory</h3>
+        <app-chart [series]="t.process"></app-chart>
+      </div>
+
+      <div class="card span2">
+        <h3>Latest values</h3>
+        <div class="stats">
+          <div class="stat" *ngFor="let g of generationsOf(t)">
+            <b>{{ fmtBytes(g.value) }}</b><span>{{ g.name }}</span>
+          </div>
+          <div class="stat"><b>{{ fmtBytes(t.latest.heap_total) }}</b><span>heap total</span></div>
+          <div class="stat"><b>{{ fmtBytes(t.latest.committed) }}</b><span>committed</span></div>
+          <div class="stat"><b>{{ t.latest.fragmentation == null ? '—' : t.latest.fragmentation!.toFixed(0) + ' %' }}</b><span>fragmentation</span></div>
+          <div class="stat"><b>{{ t.latest.alloc_rate == null ? '—' : (t.latest.alloc_rate! / 1e6).toFixed(1) + ' MB/s' }}</b><span>alloc rate</span></div>
+          <div class="stat"><b>{{ t.latest.time_in_gc == null ? '—' : t.latest.time_in_gc!.toFixed(1) + ' %' }}</b><span>time in GC</span></div>
+          <div class="stat"><b>{{ fmtBytes(t.latest.rss) }}</b><span>rss</span></div>
+          <div class="stat"><b>{{ fmtBytes(t.latest.private) }}</b><span>private</span></div>
+          <div class="stat"><b>{{ t.latest.threads ?? '—' }}</b><span>threads</span></div>
+        </div>
+      </div>
+
+      <div class="card span2">
+        <h3>Recent GCs (UTC)</h3>
+        <div class="gclog">
+          <div class="gc-line" *ngFor="let line of t.gc_log">{{ line }}</div>
+          <div class="gc-line dim" *ngIf="!t.gc_log.length">(no GCs yet)</div>
+        </div>
+      </div>
+
+      <div class="card span2">
+        <h3>Console</h3>
+        <div class="output" id="output">
+          <div *ngFor="let line of consoleLines" [class]="'line ' + line.cls">{{ line.text }}</div>
+        </div>
+        <div class="cmdline">
+          <span class="prompt">›</span>
+          <input
+            [(ngModel)]="command"
+            (keydown.enter)="submit()"
+            (keydown)="historyKey($event)"
+            placeholder="situation · snapshot · diff · path App.OrderView · help"
+            autofocus>
+        </div>
+        <div class="chips">
+          <span class="chip" *ngFor="let c of chips" (click)="chip(c)">{{ c }}</span>
+        </div>
+      </div>
+    </div>
+  </main>
+  <ng-template #noTarget>
+    <main>
+      <div class="card hero">
+        <h3>No target attached</h3>
+        <p>Use <b>+ attach process</b> to pick a running .NET process, or restart with
+        <code>mrwolf watch &lt;pid&gt;</code>.</p>
+      </div>
+    </main>
+  </ng-template>
+</div>
+
+<div class="modal-bg" *ngIf="modalOpen" (click)="closeModal()">
+  <div class="modal" (click)="$event.stopPropagation()">
+    <header>
+      <h3>Attach to a .NET process</h3>
+      <div class="spacer"></div>
+      <button class="btn" (click)="scanProcesses()">refresh</button>
+      <button class="btn" (click)="closeModal()">close</button>
+    </header>
+    <div class="procs">
+      <div class="dim pad" *ngIf="processes === null">scanning…</div>
+      <div class="dim pad" *ngIf="processes !== null && !processes!.length">no .NET processes found</div>
+      <div class="proc" *ngFor="let p of processes">
+        <button
+          class="btn primary"
+          [disabled]="p.attaching || p.attached"
+          (click)="attach(p)">
+          {{ p.attached ? 'attached ✓' : p.attaching ? 'attaching…' : 'attach ' + p.pid }}
+        </button>
+        <span class="desc">{{ p.desc }}</span>
+      </div>
+    </div>
+  </div>
+</div>

@@ -25,11 +25,12 @@ cargo run -p wolf-host -- watch                   # no pids needed: attach from 
 ```
 
 The `watch` dashboard (served on 127.0.0.1, `--port` to pin it) is the whole toolbox in
-a browser: live heap/process charts, a GC log, a process picker that attaches targets at
-runtime, and a command console exposing every CLI/MCP feature — `situation`, `snapshot`,
-`allocs`, `series`, `markers`, and the snapshot-file analyses (`open`, `types`,
-`dominators`, `diff`, `path`, `analyze`). File arguments default to the snapshots taken
-in the session.
+a browser: live heap/process charts (Angular + ECharts — zoom, pan, tooltips), a GC
+log, a process picker that attaches targets at runtime, and a command console exposing
+every CLI/MCP feature — `situation`, `snapshot`, `allocs`, `series`, `markers`, and the
+snapshot-file analyses (`open`, `types`, `dominators`, `diff`, `path`, `analyze`). File
+arguments default to the snapshots taken in the session. UI source and rebuild
+instructions live in [crates/wolf-host/web](crates/wolf-host/web/README.md).
 
 Telemetry lands in `wolf.db/storage.duckdb` — one file with `targets`, `series`,
 `points` and `events` for every session. See [INSTALL.md](INSTALL.md) for

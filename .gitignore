@@ -5,3 +5,15 @@
 !testdata/**/*.nettrace
 bin/
 obj/
+node_modules/
+
+# Angular CLI build cache (crates/wolf-host/web)
+.angular/
+
+# The default telemetry store (`mrwolf --db` default); per-run data, not source
+wolf.db/
+
+# Editor/OS noise
+.idea/
+Thumbs.db
+.DS_Store

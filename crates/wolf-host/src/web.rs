@@ -149,6 +149,9 @@ fn route(request: &Request, shared: &Shared) -> (&'static str, &'static str, Vec
         .map_or((request.path.as_str(), ""), |(p, q)| (p, q));
     match (request.method.as_str(), path) {
         ("GET", "/" | "/index.html") => html(INDEX_HTML),
+        ("GET", "/main.js") => js(MAIN_JS),
+        ("GET", "/polyfills.js") => js(POLYFILLS_JS),
+        ("GET", "/styles.css") => css(STYLES_CSS),
         ("GET", "/api/overview") => json_response(shared.executor.overview_json()),
         ("GET", "/api/processes") => json_response(processes_json(shared)),
         ("POST", "/api/attach") => {
@@ -208,6 +211,18 @@ fn body_json(request: &Request) -> Result<Value, ()> {
     serde_json::from_slice(&request.body).map_err(|_| ())
 }
 
+fn js(code: &[u8]) -> (&'static str, &'static str, Vec<u8>) {
+    ("200 OK", "text/javascript; charset=utf-8", code.to_vec())
+}
+
+fn css(code: &str) -> (&'static str, &'static str, Vec<u8>) {
+    (
+        "200 OK",
+        "text/css; charset=utf-8",
+        code.as_bytes().to_vec(),
+    )
+}
+
 fn html(page: &str) -> (&'static str, &'static str, Vec<u8>) {
     (
         "200 OK",
@@ -257,8 +272,13 @@ fn processes_json(shared: &Shared) -> Value {
     json!({ "processes": processes })
 }
 
-/// The embedded dashboard page.
-const INDEX_HTML: &str = include_str!("web/index.html");
+/// The embedded dashboard: the Angular app built in `crates/wolf-host/web` (see its
+/// README; rebuild with `npm run build` there after changing the UI). ECharts is
+/// bundled in, so the page works fully offline.
+const INDEX_HTML: &str = include_str!("web/app/browser/index.html");
+const MAIN_JS: &[u8] = include_bytes!("web/app/browser/main.js");
+const POLYFILLS_JS: &[u8] = include_bytes!("web/app/browser/polyfills.js");
+const STYLES_CSS: &str = include_str!("web/app/browser/styles.css");
 
 /// Best-effort browser open; the URL is on the console regardless.
 pub(crate) fn open_browser(url: &str) {

@@ -29,6 +29,7 @@ Rust (tokio, memmap2, bytemuck/zerocopy, duckdb). Cargo workspace with crates li
 
 - `Cargo.toml` — virtual workspace: shared package metadata, lints, and internal crate paths (`[workspace.dependencies]`). Crates inherit with `x.workspace = true`.
 - `crates/<name>/` — one crate per component. Libraries keep logic; binaries (`wolf-host`, later the CLI and MCP server) stay thin.
+- `crates/wolf-host/web/` — the `watch` dashboard's Angular source (ECharts). The built bundle lands in `crates/wolf-host/src/web/app/` and is embedded into the binary and committed; rebuild it with `npm run build` there after any UI change (see its README).
 - Add a crate only when a roadmap task needs it (planned: rules, MCP). Add new dependencies to the crate that uses them, not ahead of time.
 - `samples/` — .NET 10 test apps (`Samples.slnx`); see `samples/README.md` for each app's expected memory shape.
 - `testdata/` — recorded golden files (`ipc/` IPC responses, `nettrace/` EventPipe streams with their `.expected.txt`). Record with the crate's `examples/record_*`; check recordings for user names, paths and secrets before committing (every `.nettrace` contains the target's command line).
