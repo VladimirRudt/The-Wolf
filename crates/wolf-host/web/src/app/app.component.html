@@ -1,9 +1,24 @@
 <header>
-  <span class="logo">mr<span class="wolf">wolf</span> watch</span>
-  <span class="status" [class.lost]="!connected">
+  <span class="moon" aria-hidden="true"></span>
+  <span class="logo">mr<span class="wolf">wolf</span><span class="watch">watch</span></span>
+  <span class="conn" [class.lost]="!connected">
+    <span class="live-dot"></span>
     {{ connected ? 'up ' + fmtUptime() + ' · ' + targets.length + ' target(s)' : 'connection lost — is mrwolf still running?' }}
   </span>
   <div class="spacer"></div>
+  <button
+    class="btn icon"
+    (click)="toggleTheme()"
+    [title]="theme === 'dark' ? 'switch to day watch (light)' : 'switch to night watch (dark)'">
+    <svg *ngIf="theme === 'dark'" viewBox="0 0 24 24" width="15" height="15" fill="none"
+         stroke="currentColor" stroke-width="2" stroke-linecap="round">
+      <circle cx="12" cy="12" r="4.5" fill="currentColor" stroke="none"/>
+      <path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/>
+    </svg>
+    <svg *ngIf="theme === 'light'" viewBox="0 0 24 24" width="15" height="15" fill="currentColor">
+      <path d="M20.6 14.2A8.8 8.8 0 0 1 9.8 3.4a8.8 8.8 0 1 0 10.8 10.8z"/>
+    </svg>
+  </button>
   <button class="btn primary" (click)="openModal()">+ attach process</button>
   <button class="btn danger" (click)="stop()">stop</button>
 </header>
@@ -17,7 +32,8 @@
       class="target"
       [class.active]="t.id === focused"
       (click)="focus(t.id)">
-      <span class="pid"><span class="dot"></span><span class="id">{{ t.id }}</span></span>
+      <span class="pid-line"><span class="dot"></span>{{ parseId(t.id).pid }}</span>
+      <span class="meta" *ngIf="parseId(t.id).meta">{{ parseId(t.id).meta }}</span>
     </button>
   </aside>
 
@@ -35,24 +51,35 @@
       <div class="card span2">
         <h3>Latest values</h3>
         <div class="stats">
-          <div class="stat" *ngFor="let g of generationsOf(t)">
-            <b>{{ fmtBytes(g.value) }}</b><span>{{ g.name }}</span>
+          <div class="stat" *ngFor="let s of statCards(t)">
+            <b>
+              {{ s.value }}
+              <i
+                *ngIf="s.trend"
+                class="trend"
+                [class.up]="s.trend === 'up'"
+                [class.down]="s.trend === 'down'"
+                [class.flat]="s.trend === 'flat'"
+                >{{ s.trend === 'up' ? '▲' : s.trend === 'down' ? '▼' : '→' }}</i>
+            </b>
+            <span>{{ s.name }}</span>
           </div>
-          <div class="stat"><b>{{ fmtBytes(t.latest.heap_total) }}</b><span>heap total</span></div>
-          <div class="stat"><b>{{ fmtBytes(t.latest.committed) }}</b><span>committed</span></div>
-          <div class="stat"><b>{{ t.latest.fragmentation == null ? '—' : t.latest.fragmentation!.toFixed(0) + ' %' }}</b><span>fragmentation</span></div>
-          <div class="stat"><b>{{ t.latest.alloc_rate == null ? '—' : (t.latest.alloc_rate! / 1e6).toFixed(1) + ' MB/s' }}</b><span>alloc rate</span></div>
-          <div class="stat"><b>{{ t.latest.time_in_gc == null ? '—' : t.latest.time_in_gc!.toFixed(1) + ' %' }}</b><span>time in GC</span></div>
-          <div class="stat"><b>{{ fmtBytes(t.latest.rss) }}</b><span>rss</span></div>
-          <div class="stat"><b>{{ fmtBytes(t.latest.private) }}</b><span>private</span></div>
-          <div class="stat"><b>{{ t.latest.threads ?? '—' }}</b><span>threads</span></div>
         </div>
       </div>
 
       <div class="card span2">
         <h3>Recent GCs (UTC)</h3>
         <div class="gclog">
-          <div class="gc-line" *ngFor="let line of t.gc_log">{{ line }}</div>
+          <div class="gc-line" *ngFor="let line of t.gc_log">
+            <ng-container *ngIf="parseGc(line) as gc; else rawLine">
+              <span class="gc-time">{{ gc.time }}</span>
+              <span class="gc-badge" [class]="'gc-badge ' + gc.gen">{{ gc.gen }}</span>
+              <span class="gc-mid">{{ gc.mid }}</span>
+              <span class="spacer"></span>
+              <span class="gc-pause" [class.hot]="gc.pauseMs >= hotPauseMs">{{ gc.pause }}</span>
+            </ng-container>
+            <ng-template #rawLine>{{ line }}</ng-template>
+          </div>
           <div class="gc-line dim" *ngIf="!t.gc_log.length">(no GCs yet)</div>
         </div>
       </div>
@@ -65,14 +92,17 @@
         <div class="cmdline">
           <span class="prompt">›</span>
           <input
+            #cmdInput
             [(ngModel)]="command"
             (keydown.enter)="submit()"
             (keydown)="historyKey($event)"
-            placeholder="situation · snapshot · diff · path App.OrderView · help"
-            autofocus>
+            placeholder="situation · snapshot · diff · path App.OrderView · help">
         </div>
         <div class="chips">
           <span class="chip" *ngFor="let c of chips" (click)="chip(c)">{{ c }}</span>
+          <span class="chip ghost" (click)="clearConsole()">clear</span>
+          <div class="spacer"></div>
+          <span class="hint">press <kbd>/</kbd> to focus · <kbd>j</kbd>/<kbd>k</kbd> to switch target</span>
         </div>
       </div>
     </div>

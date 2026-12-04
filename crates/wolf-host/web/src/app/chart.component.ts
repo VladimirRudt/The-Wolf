@@ -28,20 +28,50 @@ echarts.use([
   CanvasRenderer,
 ]);
 
-export const SERIES_COLORS: Record<string, string> = {
-  gen0: '#9aa6b2',
-  gen1: '#43c6c6',
-  gen2: '#e05c5c',
-  loh: '#e3b93e',
-  poh: '#b968d6',
-  total: '#f2f4f8',
-  rss: '#3fb96f',
-  private: '#4f8ef7',
+/**
+ * gen1/gen2/POH change only at GCs, so they are drawn as step lines
+ * (`docs/architecture.md` §5); the continuously-moving series stay smooth lines.
+ */
+const STEP_SERIES = new Set(['gen1', 'gen2', 'poh']);
+
+/** Series that carry a soft gradient fill under the line. */
+const FILLED_SERIES = new Set(['total', 'rss', 'private']);
+
+/** Every color the chart needs, as CSS custom properties of the active theme. */
+interface Palette {
+  dim: string;
+  fg: string;
+  border: string;
+  borderStrong: string;
+  accent: string;
+  accentSoft: string;
+  tooltipBg: string;
+  grid: string;
+  series: Record<string, string>;
+}
+
+const SERIES_VARS: Record<string, string> = {
+  gen0: '--c-gen0',
+  gen1: '--c-gen1',
+  gen2: '--c-gen2',
+  loh: '--c-loh',
+  poh: '--c-poh',
+  total: '--c-total',
+  rss: '--c-rss',
+  private: '--c-private',
 };
+
+/** `#rrggbb` → `rgba(r,g,b,a)`. */
+function withAlpha(hex: string, alpha: number): string {
+  const n = parseInt(hex.slice(1), 16);
+  if (Number.isNaN(n)) return hex;
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+}
 
 /**
  * One live series chart: a rolling 5-minute window (x = seconds ago), updated by the
  * parent on every overview poll. Zoom/pan via mouse wheel (inside) and the slider.
+ * The palette follows the active theme (`data-theme` on <html>).
  */
 @Component({
   selector: 'app-chart',
@@ -55,11 +85,17 @@ export class ChartComponent implements AfterViewInit, OnChanges, OnDestroy {
 
   private chart?: echarts.ECharts;
   private resizeObserver?: ResizeObserver;
+  private themeObserver?: MutationObserver;
 
   ngAfterViewInit(): void {
     this.chart = echarts.init(this.host.nativeElement, undefined, { renderer: 'canvas' });
     this.resizeObserver = new ResizeObserver(() => this.chart?.resize());
     this.resizeObserver.observe(this.host.nativeElement);
+    this.themeObserver = new MutationObserver(() => this.update());
+    this.themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
     this.update();
   }
 
@@ -68,29 +104,65 @@ export class ChartComponent implements AfterViewInit, OnChanges, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.themeObserver?.disconnect();
     this.resizeObserver?.disconnect();
     this.chart?.dispose();
+  }
+
+  private cssVar(name: string): string {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  }
+
+  private palette(): Palette {
+    const series: Record<string, string> = {};
+    for (const [name, cssVar] of Object.entries(SERIES_VARS)) {
+      series[name] = this.cssVar(cssVar);
+    }
+    return {
+      dim: this.cssVar('--dim'),
+      fg: this.cssVar('--fg'),
+      border: this.cssVar('--border'),
+      borderStrong: this.cssVar('--border-strong'),
+      accent: this.cssVar('--accent'),
+      accentSoft: this.cssVar('--accent-soft'),
+      tooltipBg: this.cssVar('--tooltip-bg'),
+      grid: this.cssVar('--chart-grid'),
+      series,
+    };
+  }
+
+  private areaFill(color: string): object {
+    return {
+      color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+        { offset: 0, color: withAlpha(color, 0.22) },
+        { offset: 1, color: withAlpha(color, 0) },
+      ]),
+    };
   }
 
   private update(): void {
     if (!this.chart) return;
     const now = Date.now();
+    const p = this.palette();
     const option: EChartsCoreOption = {
       backgroundColor: 'transparent',
       animation: false,
+      textStyle: { fontFamily: 'inherit' },
       grid: { left: 56, right: 16, top: 30, bottom: 42 },
       legend: {
         top: 0,
-        textStyle: { color: '#8b94a1', fontSize: 11 },
+        icon: 'roundRect',
+        textStyle: { color: p.dim, fontSize: 11 },
         itemWidth: 14,
         itemHeight: 8,
       },
       tooltip: {
         trigger: 'axis',
-        backgroundColor: 'rgba(16,19,25,.95)',
-        borderColor: '#2b323d',
-        textStyle: { color: '#e2e6ec', fontSize: 12 },
-        axisPointer: { type: 'line', lineStyle: { color: '#4f8ef7', type: 'dashed' } },
+        backgroundColor: p.tooltipBg,
+        borderColor: p.borderStrong,
+        textStyle: { color: p.fg, fontSize: 12 },
+        extraCssText: 'border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,.3);',
+        axisPointer: { type: 'line', lineStyle: { color: p.accent, type: 'dashed' } },
         valueFormatter: (v: unknown) =>
           typeof v === 'number' ? `${v.toFixed(1)} MiB` : '—',
       },
@@ -98,16 +170,16 @@ export class ChartComponent implements AfterViewInit, OnChanges, OnDestroy {
         type: 'time',
         min: now - 300_000,
         max: now,
-        axisLine: { lineStyle: { color: '#2b323d' } },
-        axisLabel: { color: '#8b94a1', fontSize: 10, hideOverlap: true },
+        axisLine: { lineStyle: { color: p.border } },
+        axisLabel: { color: p.dim, fontSize: 10, hideOverlap: true },
         splitLine: { show: false },
       },
       yAxis: {
         type: 'value',
         name: 'MiB',
-        nameTextStyle: { color: '#8b94a1' },
-        axisLabel: { color: '#8b94a1', fontSize: 10 },
-        splitLine: { lineStyle: { color: 'rgba(43,50,61,.8)' } },
+        nameTextStyle: { color: p.dim },
+        axisLabel: { color: p.dim, fontSize: 10 },
+        splitLine: { lineStyle: { color: p.grid } },
       },
       dataZoom: [
         { type: 'inside', xAxisIndex: 0 },
@@ -116,27 +188,31 @@ export class ChartComponent implements AfterViewInit, OnChanges, OnDestroy {
           xAxisIndex: 0,
           height: 18,
           bottom: 8,
-          borderColor: '#2b323d',
-          backgroundColor: 'rgba(32,38,47,.6)',
-          fillerColor: 'rgba(79,142,247,.15)',
-          handleStyle: { color: '#4f8ef7' },
-          textStyle: { color: '#8b94a1', fontSize: 9 },
+          borderColor: p.border,
+          backgroundColor: p.accentSoft,
+          fillerColor: p.accentSoft,
+          handleStyle: { color: p.accent },
+          textStyle: { color: p.dim, fontSize: 9 },
         },
       ],
       series: this.series
         .filter((s) => s.points.length > 0)
-        .map((s) => ({
-          name: s.name,
-          type: 'line' as const,
-          showSymbol: false,
-          smooth: 0.15,
-          lineStyle: { width: s.name === 'total' ? 2 : 1.3, color: SERIES_COLORS[s.name] },
-          itemStyle: { color: SERIES_COLORS[s.name] },
-          areaStyle:
-            s.name === 'total' ? { color: 'rgba(242,244,248,.07)' } : undefined,
-          emphasis: { focus: 'series' as const },
-          data: s.points.map(([ago, mib]) => [now + ago * 1000, mib]),
-        })),
+        .map((s) => {
+          const color = p.series[s.name];
+          const stepped = STEP_SERIES.has(s.name);
+          return {
+            name: s.name,
+            type: 'line' as const,
+            showSymbol: false,
+            step: stepped ? ('end' as const) : false,
+            smooth: stepped ? 0 : 0.15,
+            lineStyle: { width: s.name === 'total' ? 2 : 1.3, color },
+            itemStyle: { color },
+            areaStyle: FILLED_SERIES.has(s.name) ? this.areaFill(color) : undefined,
+            emphasis: { focus: 'series' as const },
+            data: s.points.map(([ago, mib]) => [now + ago * 1000, mib]),
+          };
+        }),
     };
     this.chart.setOption(option, { replaceMerge: ['series'] });
   }
