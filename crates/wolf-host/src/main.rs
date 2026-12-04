@@ -1,9 +1,10 @@
 //! `mrwolf [--db DIR] <pid>...` — attach to running .NET processes and collect until
-//! ctrl-c. `mrwolf watch [--db DIR] [pid]...` — the same, with a live terminal view
-//! (P1-9); without pids it first shows a target picker. `mrwolf snapshot [--out DIR]
-//! <pid>` — capture one heap dump and build its `.briefcase` (P2-1/P2-2). `mrwolf
-//! analyze/open/diff/path <file.briefcase>...` — snapshot analysis (P2-5..P2-9). Thin:
-//! argument parsing and the final report; the logic is in the libraries.
+//! ctrl-c. `mrwolf watch [--db DIR] [--port N] [pid]...` — the same, with the live web
+//! dashboard (P1-9): charts, GC log, the full command console, and a process picker for
+//! attaching at runtime (pids optional). `mrwolf snapshot [--out DIR] <pid>` — capture
+//! one heap dump and build its `.briefcase` (P2-1/P2-2). `mrwolf analyze/open/diff/path
+//! <file.briefcase>...` — snapshot analysis (P2-5..P2-9). Thin: argument parsing and
+//! the final report; the logic is in the libraries.
 
 mod analysis_cli;
 
@@ -54,6 +55,15 @@ fn main() -> ExitCode {
                 };
                 config.db_dir = PathBuf::from(path);
             }
+            "--port" => {
+                let Some(value) = args.next() else {
+                    return usage();
+                };
+                let Ok(port) = value.parse() else {
+                    return usage();
+                };
+                config.web_port = port;
+            }
             "--help" | "-h" => {
                 usage();
                 return ExitCode::SUCCESS;
@@ -69,15 +79,9 @@ fn main() -> ExitCode {
     }
     if watch {
         config.watch = true;
-        if config.pids.is_empty() {
-            // No pids on the command line: pick targets interactively.
-            let Some(picked) = wolf_host::pick_targets() else {
-                return ExitCode::SUCCESS; // cancelled, or nothing to attach to
-            };
-            config.pids = picked.pids;
-        }
+        // Pids optional: the dashboard's process picker attaches at runtime.
     }
-    if config.pids.is_empty() {
+    if config.pids.is_empty() && !config.watch {
         return usage();
     }
 

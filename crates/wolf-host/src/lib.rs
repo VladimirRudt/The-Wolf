@@ -40,6 +40,7 @@ mod snapshot;
 mod stats;
 mod telemetry;
 mod watch;
+mod web;
 mod writer;
 
 pub use allocs::{AllocCapture, AllocRing, capture_allocs, format_capture};
@@ -61,5 +62,5 @@ pub use snapshot::{
 };
 pub use stats::{HostStats, HostStatsSnapshot};
 pub use telemetry::SelfTelemetry;
-pub use watch::{PickerResult, Watch, pick_targets};
+pub use watch::Watch;
 pub use writer::{Query, QueryOp, QueryOutcome, QueryReply, StoreOp, Writer, WriterConfig};

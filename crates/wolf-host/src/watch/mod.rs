@@ -1,28 +1,21 @@
-//! The `mrwolf watch` live terminal view (P1-9). A store cannot be read while the host
-//! writes it (DuckDB allows one writer or many readers, never both), so the view lives
-//! inside the collector process:
+//! The `mrwolf watch` live dashboard (P1-9). A store cannot be read while the host
+//! writes it (DuckDB allows one writer or many readers, never both), so the dashboard
+//! lives inside the collector process:
 //!
 //! - [`Watch`] is the tap: the writer — the data path's fan-in point — feeds it each
-//!   [`StoreOp`] it handles, so the view sees every target's points and events without
-//!   touching the store file.
-//! - [`view`] renders the tapped state with ratatui: line charts, latest values, the GC
-//!   log, and an output panel fed by storage queries that go back through the writer
-//!   ([`StoreOp::Query`]) — the writer owns the store file, so it is the only safe
-//!   reader while the host runs — and by background jobs (snapshots, `.briefcase`
-//!   analysis, allocation sampling).
-//! - [`commands`] is the view's `:` command line: every feature the CLI and the MCP
-//!   server expose (queries, snapshot, allocs, situation, heap analysis).
-//! - [`picker`] is the setup screen shown when `watch` gets no pids: pick targets before
-//!   the host starts.
+//!   [`StoreOp`] it handles, so the dashboard sees every target's points and events
+//!   without touching the store file.
+//! - [`crate::web`] serves the tapped state and the command executor over HTTP to a
+//!   local browser page (charts, GC log, command console, process picker).
+//! - [`exec`] runs the dashboard's commands: every feature the CLI and the MCP server
+//!   expose (queries through the writer, snapshots, allocs, heap analysis jobs).
+//! - [`commands`] parses the command lines and formats the `.briefcase` analyses.
 //!
 //! The tap is cheap and never grows: a map insert per registered series, two map writes
 //! per point, a capped ring for GC events, fixed-size histories for the charted series.
 
 pub(crate) mod commands;
-pub(crate) mod picker;
-pub(crate) mod view;
-
-pub use picker::{PickerResult, pick_targets};
+pub(crate) mod exec;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -251,17 +244,6 @@ fn format_gen0(event: &Event) -> Option<String> {
 /// UTC wall clock of a timestamp, `HH:MM:SS`.
 pub(crate) fn clock(ts: Timestamp) -> String {
     let secs = ts.as_nanos().div_euclid(1_000_000_000).rem_euclid(86_400);
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600,
-        (secs / 60) % 60,
-        secs % 60
-    )
-}
-
-/// `01:23:45`-style elapsed time.
-pub(crate) fn uptime(elapsed: std::time::Duration) -> String {
-    let secs = elapsed.as_secs();
     format!(
         "{:02}:{:02}:{:02}",
         secs / 3600,

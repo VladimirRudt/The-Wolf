@@ -27,6 +27,7 @@ use crate::snapshot::{SnapshotLimits, SnapshotManager, unknown_types_warning};
 use crate::stats::{HostStats, HostStatsSnapshot};
 use crate::telemetry::SelfTelemetry;
 use crate::watch::Watch;
+use crate::watch::exec::Executor;
 use crate::writer::{StoreOp, Writer, WriterConfig};
 use crate::{Error, Result};
 
@@ -49,9 +50,13 @@ pub struct HostConfig {
     /// Input queue slots of the writer thread (points and events, ~40 B per slot).
     /// A full queue blocks the producers — the backpressure point (D13).
     pub store_ring: usize,
-    /// Render the live terminal view (`mrwolf watch`, P1-9) instead of the console
-    /// report: charts, a GC log, and a storage-query panel over the tapped writer.
+    /// Serve the live web dashboard (`mrwolf watch`, P1-9) instead of printing the
+    /// console report: charts, a GC log, and the command console over the tapped
+    /// writer. In watch mode the host also accepts attaches at runtime (the
+    /// dashboard's process picker) and keeps running with zero targets.
     pub watch: bool,
+    /// Dashboard port on 127.0.0.1; 0 = any free port.
+    pub web_port: u16,
 }
 
 impl Default for HostConfig {
@@ -65,6 +70,7 @@ impl Default for HostConfig {
             report_interval: Duration::from_secs(60),
             store_ring: 8192,
             watch: false,
+            web_port: 0,
         }
     }
 }
@@ -153,6 +159,19 @@ impl Captures {
             let _ = fallback.send((format!("could not start the capture thread: {error}"), None));
         }
         rx
+    }
+
+    /// A captures instance for tests: no real captures are started through it.
+    #[cfg(test)]
+    pub(crate) fn for_test(handle: tokio::runtime::Handle, writer_tx: SyncSender<StoreOp>) -> Self {
+        Self {
+            manager: std::sync::Arc::new(std::sync::Mutex::new(SnapshotManager::new(
+                SnapshotLimits::default(),
+            ))),
+            handle,
+            out_dir: std::env::temp_dir(),
+            writer_tx,
+        }
     }
 
     /// Starts one allocation-sampling run of `pid` for `seconds` (P3-2); the channel
@@ -283,7 +302,8 @@ pub fn run(config: &HostConfig) -> Result<HostReport> {
             }
         })?;
 
-    // Attach every pid; failures are reported and skipped.
+    // Attach every pid; failures are reported and skipped. Watch mode allows zero:
+    // the dashboard's process picker attaches at runtime.
     let mut ctxs = Vec::new();
     for &pid in &config.pids {
         match start_target(pid, &handle, &sampler_tx, &writer_tx, &stats) {
@@ -291,34 +311,60 @@ pub fn run(config: &HostConfig) -> Result<HostReport> {
             Err(error) => eprintln!("mrwolf: pid {pid}: {error}"),
         }
     }
-    if ctxs.is_empty() {
+    if ctxs.is_empty() && !config.watch {
         return Err(Error::NoTargets);
     }
 
-    // The watch view's snapshot trigger (the `s` key): captures block for seconds, so
-    // each runs on its own thread; the shared manager polices the §6.1 limits.
-    let captures = config.watch.then(|| Captures {
-        manager: std::sync::Arc::new(std::sync::Mutex::new(SnapshotManager::new(
-            SnapshotLimits::default(),
-        ))),
-        handle: handle.clone(),
-        out_dir: std::env::temp_dir(),
-        writer_tx: writer_tx.clone(),
-    });
+    // The dashboard: the command executor (writer queries + background jobs), the HTTP
+    // server, and the runtime-attach channel. Captures block for seconds, so each runs
+    // on its own thread; the shared manager polices the §6.1 limits.
+    let mut attach_rx = None;
+    if config.watch {
+        let captures = Captures {
+            manager: std::sync::Arc::new(std::sync::Mutex::new(SnapshotManager::new(
+                SnapshotLimits::default(),
+            ))),
+            handle: handle.clone(),
+            out_dir: std::env::temp_dir(),
+            writer_tx: writer_tx.clone(),
+        };
+        let watch = watch
+            .clone()
+            .unwrap_or_else(|| std::sync::Arc::new(Watch::new()));
+        let executor = std::sync::Arc::new(Executor::new(watch, writer_tx.clone(), captures));
+        let (attach_tx, rx) = mpsc::sync_channel::<u32>(SAMPLER_RING);
+        match crate::web::start(
+            config.web_port,
+            executor,
+            attach_tx,
+            handle.clone(),
+            std::sync::Arc::clone(&shutdown),
+        ) {
+            Ok(dashboard) => {
+                let url = format!("http://127.0.0.1:{}", dashboard.port);
+                eprintln!("mrwolf: dashboard on {url} (ctrl-c to stop)");
+                crate::web::open_browser(&url);
+                attach_rx = Some(rx);
+            }
+            Err(error) => {
+                eprintln!("mrwolf: could not start the dashboard ({error}); using the report line");
+            }
+        }
+    }
 
     supervise(
         config,
         &stats,
         &writer_handle,
         &sampler_handle,
-        &ctxs,
+        &mut ctxs,
         &handle,
         &shutdown,
         &self_telemetry,
         &self_tx,
-        watch.as_deref(),
+        attach_rx.as_ref(),
+        &sampler_tx,
         &writer_tx,
-        captures.as_ref(),
     );
 
     // Session threads are done (supervise waits for them). End the sampler, then drop
@@ -445,74 +491,57 @@ fn start_target(
     })
 }
 
-/// The supervision loop: report on cadence, and start shutdown when ctrl-c arrives, when
-/// every target has detached, or when a worker thread died. Shutdown order matters:
-/// session threads must be finished before the writer senders drop, so no record is
-/// ever left undrained. In watch mode the loop renders the live view and handles its
-/// keys instead of printing the report line; the terminal is restored when the view
-/// drops.
+/// The supervision loop: report on cadence, accept runtime attaches (the dashboard's
+/// process picker), and start shutdown when ctrl-c or the dashboard asks, when every
+/// target has detached (non-watch mode only — the dashboard may attach new targets at
+/// any time), or when a worker thread died. Shutdown order matters: session threads
+/// must be finished before the writer senders drop, so no record is ever left
+/// undrained.
 #[allow(clippy::too_many_arguments)]
 fn supervise(
     config: &HostConfig,
     stats: &Arc<HostStats>,
     writer_handle: &JoinHandle<Writer<Store>>,
     sampler_handle: &JoinHandle<Sampler>,
-    ctxs: &[TargetCtx],
+    ctxs: &mut Vec<TargetCtx>,
     handle: &tokio::runtime::Handle,
     shutdown: &Arc<AtomicBool>,
     self_telemetry: &SelfTelemetry,
     self_tx: &SyncSender<StoreOp>,
-    watch: Option<&Watch>,
-    store_input: &SyncSender<StoreOp>,
-    captures: Option<&Captures>,
+    attach_rx: Option<&mpsc::Receiver<u32>>,
+    sampler_tx: &SyncSender<ProcessIn>,
+    writer_tx: &SyncSender<StoreOp>,
 ) {
-    /// Frame cadence of the watch view; the report line cadence stays `report_interval`.
-    const FRAME: Duration = Duration::from_millis(500);
-    // Entering the view can fail (no terminal); fall back to the report line then.
-    let mut view = match watch {
-        Some(_) => match crate::watch::view::View::enter() {
-            Ok(view) => Some(view),
-            Err(error) => {
-                eprintln!(
-                    "mrwolf: no terminal for the watch view ({error}); using the report line"
-                );
-                None
-            }
-        },
-        None => None,
-    };
-    let mut view_state = view
-        .as_ref()
-        .map(|_| crate::watch::view::ViewState::default());
-    let mut next_frame = Instant::now();
     let mut next_report = Instant::now() + config.report_interval;
     let mut stopping = false;
     loop {
         let now = Instant::now();
-        if let (Some(view), Some(view_state), Some(watch)) =
-            (view.as_mut(), view_state.as_mut(), watch)
-        {
-            view_state.handle_input(watch, store_input, shutdown, captures);
-            if now >= next_frame {
-                view.draw(watch, view_state);
-                next_frame = now + FRAME;
+        if let Some(attach_rx) = attach_rx {
+            while let Ok(pid) = attach_rx.try_recv() {
+                if ctxs
+                    .iter()
+                    .any(|ctx| ctx.pid == pid && !ctx.flags.detached.load(Ordering::Relaxed))
+                {
+                    continue; // already attached and live
+                }
+                match start_target(pid, handle, sampler_tx, writer_tx, stats) {
+                    Ok(ctx) => ctxs.push(ctx),
+                    Err(error) => eprintln!("mrwolf: pid {pid}: {error}"),
+                }
             }
         }
         if now >= next_report {
-            report(ctxs, stats, self_telemetry, self_tx, view.is_none());
+            report(ctxs, stats, self_telemetry, self_tx, !config.watch);
             next_report = now + config.report_interval;
         }
         let worker_died = writer_handle.is_finished() || sampler_handle.is_finished();
-        if !stopping
-            && (shutdown.load(Ordering::Relaxed)
-                || worker_died
-                || ctxs
-                    .iter()
-                    .all(|ctx| ctx.flags.detached.load(Ordering::Relaxed)))
-        {
+        let all_detached = !config.watch
+            && ctxs
+                .iter()
+                .all(|ctx| ctx.flags.detached.load(Ordering::Relaxed));
+        if !stopping && (shutdown.load(Ordering::Relaxed) || worker_died || all_detached) {
             stopping = true;
-            if view.is_none() {
-                // In watch mode the line would land on the alternate screen and vanish.
+            if !config.watch {
                 println!("mrwolf: stopping sessions...");
             }
             stop_sessions(ctxs, handle);
@@ -522,6 +551,8 @@ fn supervise(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    // Let the web server's accept thread exit too (it watches the same flag).
+    shutdown.store(true, Ordering::Relaxed);
 }
 
 /// One report tick: self-telemetry into the writer, then — unless the watch view owns

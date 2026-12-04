@@ -18,14 +18,15 @@ server are on the [roadmap](docs/roadmap.md).
 # Terminal 1: something to watch
 dotnet run --project samples/LeakyOrderService    # prints its PID
 
-# Terminal 2: collect (add `watch` for a live view of heap, memory and GCs)
+# Terminal 2: collect (add `watch` for the live web dashboard)
 cargo run -p wolf-host -- 4812                    # ctrl-c to stop
-cargo run -p wolf-host -- watch 4812              # same, with the live terminal view
-cargo run -p wolf-host -- watch                   # pick targets interactively
+cargo run -p wolf-host -- watch 4812              # same, with the dashboard in your browser
+cargo run -p wolf-host -- watch                   # no pids needed: attach from the dashboard
 ```
 
-The `watch` view is the whole toolbox in a terminal: live charts, a GC log, and a `:`
-command line (`:` then `help`) exposing every CLI/MCP feature — `situation`, `snapshot`,
+The `watch` dashboard (served on 127.0.0.1, `--port` to pin it) is the whole toolbox in
+a browser: live heap/process charts, a GC log, a process picker that attaches targets at
+runtime, and a command console exposing every CLI/MCP feature — `situation`, `snapshot`,
 `allocs`, `series`, `markers`, and the snapshot-file analyses (`open`, `types`,
 `dominators`, `diff`, `path`, `analyze`). File arguments default to the snapshots taken
 in the session.
