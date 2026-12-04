@@ -1,17 +1,15 @@
 //! The session thread (D13): one thread per attached target, owning everything about its
-//! target's diagnostic session — blocking reads straight into the nettrace parser's
-//! buffer, GC correlation and counter decoding in place, mapping to contract points and
-//! events, and the target/session lifecycle events. Results go straight to the writer's
-//! bounded queue; a full queue blocks here — that is the backpressure (D13): the pipe
-//! fills, the runtime drops, and the parser counts the sequence gaps.
+//! target's diagnostic session — GC correlation and counter decoding in place, mapping to
+//! contract points and events, and the target/session lifecycle events. Results go
+//! straight to the writer's bounded queue; a full queue blocks here — that is the
+//! backpressure (D13): the pipe fills, the runtime drops, and the parser counts the
+//! sequence gaps.
 //!
-//! [`SessionDecoder`] holds all decoding state and is I/O-free, so tests can drive it
-//! with recorded streams; [`SessionTarget`] holds the mapping state (series descriptors,
-//! lifecycle flags) and is I/O-free for the same reason; [`run_session`] is the thin
-//! I/O loop around them.
+//! [`SessionDecoder`] holds all decoding and mapping state and is I/O-free, so tests can
+//! drive it with recorded streams; [`run_session`] is the thin I/O loop around it (the
+//! shared [`read_stream`](crate::read_stream) pump).
 
 use std::cell::Cell;
-use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -19,51 +17,21 @@ use std::sync::mpsc::SyncSender;
 use serde_json::{Map, Value, json};
 use wolf_contract::{TargetId, Timestamp};
 use wolf_dotnet::{
-    ContractMapper as _, Decoded, DotnetTelemetry, EcEvent, EcSeries, EcStringPool, GcCorrelator,
-    GcSeries, Gen0Summary, add_gen0, decode_counter,
+    ContractMapper as _, Decoded, DotnetTelemetry, EcEvent, EcSeries, GcCorrelator, GcSeries,
+    Gen0Summary, add_gen0, decode_counter,
 };
 use wolf_ipc::{EventSession, ProcessInfo, SessionId};
-use wolf_nettrace::{NettraceParser, ParseError};
+use wolf_nettrace::{Event, NettraceParser, Stats};
 
 use super::SessionStats;
 use crate::stats::HostStats;
+use crate::stream::{Flow, Pump, StreamEnd, read_stream};
 use crate::writer::StoreOp;
 
 const TARGET_ATTACHED: &str = "target.attached";
 const TARGET_DETACHED: &str = "target.detached";
 const SESSION_STARTED: &str = "session.started";
 const SESSION_LOST: &str = "session.lost";
-
-/// What a session thread decodes; [`SessionTarget`] maps it to contract points and events.
-#[derive(Debug)]
-pub enum SessionItem {
-    /// A correlated GC (gen1/gen2) or a per-second gen0 summary.
-    Telemetry(DotnetTelemetry),
-    /// One `System.Runtime` counter sample; `ts` is the event time converted to UTC.
-    Counter { ts: Timestamp, counter: EcEvent },
-    /// The stream ended; carries why. Always the last item of a session.
-    Ended(SessionEnd),
-}
-
-/// Why a session's stream ended (`target.detached` / `session.lost` reasons, §2).
-#[derive(Debug)]
-pub enum SessionEnd {
-    /// End of stream: the process exited or the session was stopped.
-    StreamClosed,
-    /// Corrupt stream; no resync is possible (`docs/collector-dotnet.md` §3.1).
-    ParseError(ParseError),
-    Io(io::Error),
-}
-
-impl std::fmt::Display for SessionEnd {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::StreamClosed => write!(f, "stream closed"),
-            Self::ParseError(e) => write!(f, "corrupt stream: {e}"),
-            Self::Io(e) => write!(f, "stream error: {e}"),
-        }
-    }
-}
 
 /// Lifecycle flags shared between the host, the session thread and the process sampler.
 /// Created by the host, carried into the session thread, so stop and liveness signals
@@ -95,7 +63,7 @@ impl Default for TargetFlags {
     }
 }
 
-/// Everything a session thread needs to map its own stream: the target's series and its
+/// Everything a session needs to map its own stream: the target's series and its
 /// lifecycle flags. One thread per session means the session owns its routing state
 /// outright — no slots, no shared target table.
 #[derive(Debug)]
@@ -177,43 +145,52 @@ impl SessionTarget {
         self.event(TARGET_DETACHED, event_data([("reason", json!(reason))]))
     }
 
-    /// Maps one decoded item to store ops. `Ended` is terminal: it sets the lifecycle
-    /// flags and emits the detach events.
-    pub fn map(&mut self, item: SessionItem, stats: &HostStats, emit: &mut dyn FnMut(StoreOp)) {
-        match item {
-            SessionItem::Telemetry(telemetry) => {
-                telemetry.to_events(&self.id, &mut |event| emit(StoreOp::Event(event)));
-                telemetry.to_points(self.gc.ids(), &mut |point| {
-                    emit(StoreOp::Point(point));
-                });
+    /// Maps one correlated GC or gen0 summary to store ops.
+    pub fn emit_telemetry(&self, telemetry: DotnetTelemetry, emit: &mut dyn FnMut(StoreOp)) {
+        telemetry.to_events(&self.id, &mut |event| emit(StoreOp::Event(event)));
+        telemetry.to_points(self.gc.ids(), &mut |point| {
+            emit(StoreOp::Point(point));
+        });
+    }
+
+    /// Maps one `System.Runtime` counter sample to at most one point; counters the
+    /// catalogue doesn't track are skipped and counted in self-telemetry.
+    fn emit_counter(
+        &self,
+        ts: Timestamp,
+        counter: &EcEvent,
+        stats: &HostStats,
+        emit: &mut dyn FnMut(StoreOp),
+    ) {
+        match self.ec.point(ts, counter) {
+            Some(point) => emit(StoreOp::Point(point)),
+            None => {
+                stats.counters_skipped.fetch_add(1, Ordering::Relaxed);
             }
-            SessionItem::Counter { ts, counter } => match self.ec.point(ts, &counter) {
-                Some(point) => emit(StoreOp::Point(point)),
-                None => {
-                    stats.counters_skipped.fetch_add(1, Ordering::Relaxed);
-                }
-            },
-            SessionItem::Ended(end) => {
-                self.flags.detached.store(true, Ordering::Relaxed);
-                self.flags.active.store(false, Ordering::Relaxed);
-                match end {
-                    SessionEnd::StreamClosed => {
-                        let reason = if self.flags.detaching.load(Ordering::Relaxed) {
-                            "stopped"
-                        } else {
-                            "exited"
-                        };
-                        emit(self.event(TARGET_DETACHED, event_data([("reason", json!(reason))])));
-                    }
-                    error => {
-                        let reason = error.to_string();
-                        emit(self.event(
-                            SESSION_LOST,
-                            event_data([("kind", json!("telemetry")), ("reason", json!(reason))]),
-                        ));
-                        emit(self.event(TARGET_DETACHED, event_data([("reason", json!("error"))])));
-                    }
-                }
+        }
+    }
+
+    /// The stream's end is terminal: it sets the lifecycle flags and emits the detach
+    /// events.
+    pub fn emit_end(&self, end: &StreamEnd, emit: &mut dyn FnMut(StoreOp)) {
+        self.flags.detached.store(true, Ordering::Relaxed);
+        self.flags.active.store(false, Ordering::Relaxed);
+        match end {
+            StreamEnd::Stopped | StreamEnd::StreamClosed => {
+                let reason = if self.flags.detaching.load(Ordering::Relaxed) {
+                    "stopped"
+                } else {
+                    "exited"
+                };
+                emit(self.event(TARGET_DETACHED, event_data([("reason", json!(reason))])));
+            }
+            error => {
+                let reason = error.to_string();
+                emit(self.event(
+                    SESSION_LOST,
+                    event_data([("kind", json!("telemetry")), ("reason", json!(reason))]),
+                ));
+                emit(self.event(TARGET_DETACHED, event_data([("reason", json!("error"))])));
             }
         }
     }
@@ -236,101 +213,91 @@ fn event_data(pairs: impl IntoIterator<Item = (&'static str, Value)>) -> Map<Str
     )
 }
 
-/// All state of one session's decode path: parser, GC correlation, gen0 summary and the
-/// counter string pool. No I/O: feed bytes via [`Self::spare`] + [`Self::commit`].
+/// All state of one session's decode and mapping path: GC correlation, gen0 summary and
+/// the target's series. No I/O: the read loop feeds parsed events via
+/// [`Self::on_event`] and reports chunks via [`Self::on_chunk`].
 #[derive(Debug)]
 pub struct SessionDecoder {
-    parser: NettraceParser,
     correlator: GcCorrelator,
     gen0_pending: Option<Gen0Summary>,
-    pool: EcStringPool,
+    target: SessionTarget,
     stats: Arc<SessionStats>,
 }
 
 impl SessionDecoder {
-    pub fn new(stats: Arc<SessionStats>) -> Self {
+    pub fn new(target: SessionTarget, stats: Arc<SessionStats>) -> Self {
         Self {
-            parser: NettraceParser::new(),
             correlator: GcCorrelator::new(),
             gen0_pending: None,
-            pool: EcStringPool::new(),
+            target,
             stats,
         }
     }
 
-    /// Where the next chunk goes (`read_chunk(parser.spare())`).
-    pub fn spare(&mut self) -> &mut [u8] {
-        self.parser.spare()
+    /// The mapping state (lifecycle ops at session start).
+    pub fn target(&self) -> &SessionTarget {
+        &self.target
     }
 
-    /// Decodes `n` freshly read bytes; every produced item goes to `emit`.
-    ///
-    /// # Errors
-    ///
-    /// A corrupt stream. The session cannot be resynced; end it.
-    pub fn commit(
+    /// Decodes one parsed event; every produced store op goes to `emit`.
+    pub fn on_event(
         &mut self,
-        n: usize,
-        emit: &mut impl FnMut(SessionItem),
-    ) -> Result<(), ParseError> {
+        event: &Event<'_>,
+        host_stats: &HostStats,
+        emit: &mut dyn FnMut(StoreOp),
+    ) {
         let Self {
-            parser,
             correlator,
             gen0_pending,
-            pool,
-            stats,
+            target,
+            ..
         } = self;
-        parser.commit(n, |event| {
-            correlator.on_event(&event, &mut |gc| {
-                if gc.generation == 0 {
-                    // gen0 runs far too often to store one event per GC (§3.2).
-                    add_gen0(gen0_pending, gc, &mut |summary| {
-                        emit(SessionItem::Telemetry(DotnetTelemetry::Gen0Summary(
-                            summary,
-                        )));
-                    });
-                } else {
-                    emit(SessionItem::Telemetry(DotnetTelemetry::Gc(gc)));
-                }
-            });
-            match decode_counter(&event, pool) {
-                Decoded::Other => {}
-                Decoded::Unreadable => {
-                    stats.unreadable_counters.fetch_add(1, Ordering::Relaxed);
-                }
-                Decoded::Value(counter) => {
-                    emit(SessionItem::Counter {
-                        ts: Timestamp::from_nanos(event.time_utc_ns()),
-                        counter,
-                    });
-                }
+        correlator.on_event(event, &mut |gc| {
+            if gc.generation == 0 {
+                // gen0 runs far too often to store one event per GC (§3.2).
+                add_gen0(gen0_pending, gc, &mut |summary| {
+                    target.emit_telemetry(DotnetTelemetry::Gen0Summary(summary), emit);
+                });
+            } else {
+                target.emit_telemetry(DotnetTelemetry::Gc(gc), emit);
             }
-        })?;
-        self.sync_stats();
-        Ok(())
-    }
-
-    /// Session end: the pending gen0 summary is emitted at session stop (§3.2), then the
-    /// final stats snapshot.
-    pub fn finish(&mut self, emit: &mut impl FnMut(SessionItem)) {
-        if let Some(summary) = self.gen0_pending.take() {
-            emit(SessionItem::Telemetry(DotnetTelemetry::Gen0Summary(
-                summary,
-            )));
+        });
+        match decode_counter(event) {
+            Decoded::Other => {}
+            Decoded::Unreadable => {
+                self.stats
+                    .unreadable_counters
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Decoded::Value(counter) => {
+                let ts = Timestamp::from_nanos(event.time_utc_ns());
+                target.emit_counter(ts, &counter, host_stats, emit);
+            }
         }
-        self.sync_stats();
     }
 
-    fn sync_stats(&self) {
-        let parser = self.parser.stats();
-        SessionStats::set(&self.stats.events, parser.events);
-        SessionStats::set(&self.stats.dropped, parser.dropped_events);
-        SessionStats::set(&self.stats.unknown, parser.unknown_events);
-        SessionStats::set(&self.stats.skipped_blocks, parser.skipped_blocks);
+    /// One committed chunk: byte count and the parser's cumulative counters, copied into
+    /// the session's self-telemetry.
+    pub fn on_chunk(&self, n: usize, parser_stats: Stats) {
+        self.stats.bytes.fetch_add(n as u64, Ordering::Relaxed);
+        SessionStats::set(&self.stats.events, parser_stats.events);
+        SessionStats::set(&self.stats.dropped, parser_stats.dropped_events);
+        SessionStats::set(&self.stats.unknown, parser_stats.unknown_events);
+        SessionStats::set(&self.stats.skipped_blocks, parser_stats.skipped_blocks);
         let correlator = self.correlator.stats();
         SessionStats::set(&self.stats.gcs, correlator.gcs);
         SessionStats::set(&self.stats.unreadable_gc, correlator.unreadable_events);
         SessionStats::set(&self.stats.stale, correlator.stale_entries);
+    }
+
+    /// Session end: the pending gen0 summary is emitted at session stop (§3.2), then the
+    /// detach events.
+    pub fn finish(&mut self, end: &StreamEnd, emit: &mut dyn FnMut(StoreOp)) {
+        if let Some(summary) = self.gen0_pending.take() {
+            self.target
+                .emit_telemetry(DotnetTelemetry::Gen0Summary(summary), emit);
+        }
+        self.target.emit_end(end, emit);
     }
 }
 
@@ -340,41 +307,42 @@ impl SessionDecoder {
 pub fn run_session(
     mut session: EventSession,
     session_id: SessionId,
-    mut target: SessionTarget,
+    target: SessionTarget,
     info: ProcessInfo,
     tx: SyncSender<StoreOp>,
     stats: Arc<SessionStats>,
     host_stats: Arc<HostStats>,
 ) {
-    let mut decoder = SessionDecoder::new(stats);
-    let _ = tx.send(target.register_op());
-    let _ = tx.send(target.attached_event(&info));
-    let _ = tx.send(target.started_event(session_id));
+    let mut decoder = SessionDecoder::new(target, stats);
+    let _ = tx.send(decoder.target().register_op());
+    let _ = tx.send(decoder.target().attached_event(&info));
+    let _ = tx.send(decoder.target().started_event(session_id));
+    let mut parser = NettraceParser::new();
     let alive = Cell::new(true);
-    let mut forward = |item| {
-        target.map(item, &host_stats, &mut |op| {
-            if tx.send(op).is_err() {
-                // The writer is gone; keep decoding nothing, just unwind.
-                alive.set(false);
-            }
-        });
-    };
-    let end = loop {
-        if !alive.get() {
-            // Report a clean end; the record itself will fail to send, which is fine.
-            break SessionEnd::StreamClosed;
+    let mut forward = |op: StoreOp| {
+        if tx.send(op).is_err() {
+            // The writer is gone; keep decoding nothing, just unwind.
+            alive.set(false);
         }
-        match session.read_chunk(decoder.spare()) {
-            Ok(0) => break SessionEnd::StreamClosed,
-            Ok(n) => {
-                decoder.stats.bytes.fetch_add(n as u64, Ordering::Relaxed);
-                if let Err(error) = decoder.commit(n, &mut forward) {
-                    break SessionEnd::ParseError(error);
+    };
+    let mut end = read_stream(&mut session, &mut parser, &mut |pump| {
+        match pump {
+            Pump::Event(event) => {
+                if alive.get() {
+                    decoder.on_event(&event, &host_stats, &mut forward);
                 }
             }
-            Err(error) => break SessionEnd::Io(error),
+            Pump::Chunk(n, stats) => decoder.on_chunk(n, stats),
         }
-    };
-    decoder.finish(&mut forward);
-    forward(SessionItem::Ended(end));
+        if alive.get() {
+            Flow::Continue
+        } else {
+            Flow::Stop
+        }
+    });
+    if !alive.get() {
+        // Report a clean end; the record itself will fail to send, which is fine.
+        end = StreamEnd::StreamClosed;
+    }
+    decoder.finish(&end, &mut forward);
 }

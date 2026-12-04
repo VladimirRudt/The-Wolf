@@ -5,7 +5,7 @@
 //! Plain threads and bounded channels, no framework (D13):
 //!
 //! ```text
-//! per target: session thread (EventSession → SessionDecoder → SessionTarget)
+//! per target: session thread (EventSession → read_stream → SessionDecoder)
 //!       │  posts StoreOps into the writer's bounded queue (a full queue is the
 //!       │  backpressure point — the pipe fills, the runtime drops, the parser
 //!       │  counts the sequence gaps)
@@ -26,8 +26,8 @@
 //! Called without pids, `watch` first shows a picker for targets.
 //!
 //! Resource accounting (bounded): per target a 256 KiB parser buffer; the writer queue
-//! (`store_ring`); counter strings are rented from the EC pool (`wolf-dotnet`); batch
-//! buffers keep steady-state capacity. Nothing in the data path grows with uptime.
+//! (`store_ring`); batch buffers keep steady-state capacity. Nothing in the data path
+//! grows with uptime.
 
 mod allocs;
 mod attach;
@@ -38,6 +38,7 @@ mod sampler;
 mod situation;
 mod snapshot;
 mod stats;
+mod stream;
 mod telemetry;
 mod watch;
 mod web;
@@ -45,14 +46,12 @@ mod writer;
 
 pub use allocs::{AllocCapture, AllocRing, capture_allocs, format_capture};
 pub use attach::{
-    Attached, alloc_session_config, attach, heap_dump_session_config, host_name, target_id,
-    telemetry_session_config, type_flush_session_config,
+    Attached, alloc_session_config, attach, connect, heap_dump_session_config, host_name,
+    target_id, telemetry_session_config, type_flush_session_config,
 };
 pub use error::{Error, Result};
 pub use host::{HostConfig, HostReport, run};
-pub use producers::session::{
-    SessionDecoder, SessionEnd, SessionItem, SessionTarget, TargetFlags, run_session,
-};
+pub use producers::session::{SessionDecoder, SessionTarget, TargetFlags, run_session};
 pub use producers::{SessionStats, SessionStatsSnapshot};
 pub use sampler::{ProcessIn, ProcessTarget, Sampler};
 pub use situation::gather_situation;
@@ -61,6 +60,7 @@ pub use snapshot::{
     capture_heap_dump, unknown_types_warning,
 };
 pub use stats::{HostStats, HostStatsSnapshot};
+pub use stream::{Flow, Pump, StreamEnd, read_stream};
 pub use telemetry::SelfTelemetry;
 pub use watch::Watch;
 pub use writer::{Query, QueryOp, QueryOutcome, QueryReply, StoreOp, Writer, WriterConfig};

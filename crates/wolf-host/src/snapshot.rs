@@ -31,7 +31,8 @@ use wolf_dotnet::{CaptureItem, HeapDumpCapture, HeapDumpEvent};
 use wolf_ipc::DiagnosticsClient;
 use wolf_nettrace::NettraceParser;
 
-use crate::attach::{attach, heap_dump_session_config, host_name, type_flush_session_config};
+use crate::attach::{connect, heap_dump_session_config, host_name, type_flush_session_config};
+use crate::stream::{Flow, Pump, StreamEnd, read_stream};
 use crate::{Error, Result};
 
 /// `dotnet-gcdump`: assume there is no heap if no dump data arrives within 5 s.
@@ -62,9 +63,9 @@ pub fn capture_heap_dump(
     out_dir: &Path,
     handle: &tokio::runtime::Handle,
 ) -> Result<SnapshotOutcome> {
-    let attached = attach(pid, handle)?;
-    flush_type_table(&attached.client)?;
-    let session = attached.client.start_session(&heap_dump_session_config())?;
+    let client = connect(pid)?;
+    flush_type_table(&client)?;
+    let session = client.start_session(&heap_dump_session_config())?;
     let session_id = session.id();
     let spool_path = out_dir.join(format!(
         "{}_{}_{}.spool",
@@ -104,7 +105,7 @@ pub fn capture_heap_dump(
     };
     // Stop the session whatever happened: on success the dump is complete, on failure
     // the capture thread's stream must end so it can be joined.
-    let _ = handle.block_on(attached.client.stop_session(session_id));
+    let _ = handle.block_on(client.stop_session(session_id));
     let _ = capture_handle.join();
 
     match outcome {
@@ -151,21 +152,10 @@ fn run_capture(
     let mut completed = None;
     let mut failure: Option<Error> = None;
 
-    loop {
-        match session.read_chunk(parser.spare()) {
-            Ok(0) => {
-                if completed.is_none() {
-                    failure = Some(Error::Snapshot(
-                        "stream closed before the dump GC completed".into(),
-                    ));
-                }
-                break;
-            }
-            Ok(n) => {
-                let commit = parser.commit(n, |event| {
-                    if failure.is_some() {
-                        return;
-                    }
+    let end = read_stream(session, &mut parser, &mut |pump| {
+        match pump {
+            Pump::Event(event) => {
+                if failure.is_none() {
                     let on_event = capture.on_event(&event, &mut |item| match item {
                         CaptureItem::Dump(dump) => {
                             if let Err(error) = spool_record(&mut spool, dump, &mut counts) {
@@ -177,22 +167,30 @@ fn run_capture(
                     if let Err(fault) = on_event {
                         failure = Some(Error::Snapshot(fault.to_string()));
                     }
-                });
-                if let Err(error) = commit {
-                    failure = Some(Error::Parse(error));
                 }
+            }
+            Pump::Chunk(..) => {
                 if capture.saw_dump_data() {
                     saw_data.store(true, Ordering::Relaxed);
                 }
-                if failure.is_some() || completed.is_some() {
-                    break;
-                }
-            }
-            Err(error) => {
-                failure = Some(Error::Io(error));
-                break;
             }
         }
+        if failure.is_some() || completed.is_some() {
+            Flow::Stop
+        } else {
+            Flow::Continue
+        }
+    });
+    match end {
+        StreamEnd::Stopped | StreamEnd::StreamClosed => {
+            if completed.is_none() && failure.is_none() {
+                failure = Some(Error::Snapshot(
+                    "stream closed before the dump GC completed".into(),
+                ));
+            }
+        }
+        StreamEnd::ParseError(error) => failure = Some(Error::Parse(error)),
+        StreamEnd::Io(error) => failure = Some(Error::Io(error)),
     }
 
     let gc = completed

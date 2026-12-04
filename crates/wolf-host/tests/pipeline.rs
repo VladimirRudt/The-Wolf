@@ -9,8 +9,8 @@ use std::time::Duration;
 use wolf_contract::{TargetId, Timestamp};
 use wolf_dotnet::{DotnetTelemetry, EcSeries, GcKind, GcReason, GcSeries, HeapStats};
 use wolf_host::{
-    HostStats, SelfTelemetry, SessionEnd, SessionItem, SessionStatsSnapshot, SessionTarget,
-    StoreOp, TargetFlags, Writer, WriterConfig,
+    HostStats, SelfTelemetry, SessionStatsSnapshot, SessionTarget, StoreOp, StreamEnd, TargetFlags,
+    Writer, WriterConfig,
 };
 use wolf_ipc::{ProcessInfo, SessionId};
 use wolf_storage::{ReadStore, Store};
@@ -51,20 +51,18 @@ fn process_info() -> ProcessInfo {
 /// loop would: ops in via `handle`, persistence via `flush`.
 struct Rig {
     writer: Writer<Store>,
-    stats: Arc<HostStats>,
 }
 
 impl Rig {
     fn start() -> Self {
-        let stats = Arc::new(HostStats::default());
         let writer = Writer::new(
             Store::open_in_memory().expect("store"),
-            Arc::clone(&stats),
+            Arc::new(HostStats::default()),
             WriterConfig {
                 flush_interval: Duration::from_millis(10),
             },
         );
-        Self { writer, stats }
+        Self { writer }
     }
 }
 
@@ -98,15 +96,13 @@ fn session(flags: &TargetFlags) -> (SessionTarget, Vec<StoreOp>) {
 fn telemetry_flows_through_the_writer() {
     let mut rig = Rig::start();
     let flags = TargetFlags::new();
-    let (mut session_target, ops) = session(&flags);
+    let (session_target, ops) = session(&flags);
     drain(&mut rig, ops);
 
     let mut mapped = Vec::new();
-    session_target.map(
-        SessionItem::Telemetry(DotnetTelemetry::Gc(gc_completed(2))),
-        &rig.stats,
-        &mut |op| mapped.push(op),
-    );
+    session_target.emit_telemetry(DotnetTelemetry::Gc(gc_completed(2)), &mut |op| {
+        mapped.push(op)
+    });
     drain(&mut rig, mapped);
 
     // Attach + GC event: target.attached (wall clock) and dotnet.gc (stream time).
@@ -147,15 +143,11 @@ fn telemetry_flows_through_the_writer() {
 fn stream_end_detaches_the_target_with_a_reason() {
     let mut rig = Rig::start();
     let flags = TargetFlags::new();
-    let (mut session_target, ops) = session(&flags);
+    let (session_target, ops) = session(&flags);
     drain(&mut rig, ops);
 
     let mut mapped = Vec::new();
-    session_target.map(
-        SessionItem::Ended(SessionEnd::StreamClosed),
-        &rig.stats,
-        &mut |op| mapped.push(op),
-    );
+    session_target.emit_end(&StreamEnd::StreamClosed, &mut |op| mapped.push(op));
     drain(&mut rig, mapped);
     assert!(flags.detached.load(Ordering::Relaxed));
     assert!(!flags.active.load(Ordering::Relaxed));
@@ -176,14 +168,10 @@ fn stream_end_detaches_the_target_with_a_reason() {
     let mut rig = Rig::start();
     let flags = TargetFlags::new();
     flags.detaching.store(true, Ordering::Relaxed);
-    let (mut target, ops) = session(&flags);
+    let (target, ops) = session(&flags);
     drain(&mut rig, ops);
     let mut mapped = Vec::new();
-    target.map(
-        SessionItem::Ended(SessionEnd::StreamClosed),
-        &rig.stats,
-        &mut |op| mapped.push(op),
-    );
+    target.emit_end(&StreamEnd::StreamClosed, &mut |op| mapped.push(op));
     drain(&mut rig, mapped);
     let events = rig
         .writer
@@ -201,16 +189,12 @@ fn stream_end_detaches_the_target_with_a_reason() {
 fn a_stream_error_records_session_lost_and_detached() {
     let mut rig = Rig::start();
     let flags = TargetFlags::new();
-    let (mut session_target, ops) = session(&flags);
+    let (session_target, ops) = session(&flags);
     drain(&mut rig, ops);
 
     let error = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "pipe broke");
     let mut mapped = Vec::new();
-    session_target.map(
-        SessionItem::Ended(SessionEnd::Io(error)),
-        &rig.stats,
-        &mut |op| mapped.push(op),
-    );
+    session_target.emit_end(&StreamEnd::Io(error), &mut |op| mapped.push(op));
     drain(&mut rig, mapped);
     assert!(flags.detached.load(Ordering::Relaxed));
 

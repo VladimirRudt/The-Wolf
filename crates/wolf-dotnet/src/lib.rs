@@ -3,14 +3,14 @@
 //! GC telemetry (`docs/collector-dotnet.md` §3.2), on the session source's thread:
 //!
 //! ```text
-//! wolf_nettrace::Event → GcTracker → DotnetTelemetry → (session channel) → to_contract → storage
+//! wolf_nettrace::Event → GcCorrelator → DotnetTelemetry → ContractMapper → storage
 //! ```
 //!
 //! [`GcCorrelator`] groups the runtime's GC events into one [`GcCompleted`] per GC;
-//! [`GcTracker`] adds the gen0 summary; [`to_contract`] maps the result to the metric and
-//! event names of the catalogue (§4). EventCounters (`System.Runtime`, §3.3) need no
-//! correlation: [`decode_counter`] yields one [`EcEvent`] per sample, and [`EcSeries`]
-//! maps it to the catalogue's timer series.
+//! [`add_gen0`] summarizes the gen0 ones; [`ContractMapper`] maps the result to the
+//! metric and event names of the catalogue (§4). EventCounters (`System.Runtime`, §3.3)
+//! need no correlation: [`decode_counter`] yields one [`EcEvent`] per sample, and
+//! [`EcSeries`] maps it to the catalogue's timer series.
 
 mod alloc;
 mod capture;
@@ -28,9 +28,11 @@ pub use alloc::{
     decode_alloc_event,
 };
 pub use capture::{CaptureFault, CaptureItem, HeapDumpCapture};
-pub use contract::{ContractMapper, DotnetTelemetry, EcSeries, GC_EVENT, GEN0_SUMMARY_EVENT, GcSeries, GcSeriesIds};
+pub use contract::{
+    ContractMapper, DotnetTelemetry, EcSeries, GC_EVENT, GEN0_SUMMARY_EVENT, GcSeries, GcSeriesIds,
+};
 pub use correlator::{CorrelatorStats, GcCorrelator};
-pub use ec_events::{CounterType, EcEvent, EcString, EcStringPool, decode_counter};
+pub use ec_events::{CounterType, EcEvent, decode_counter};
 pub use events_decoding::Decoded;
 pub use gc::{GENERATIONS, GcCompleted, GcKind, GcReason, HeapStats};
 pub use gen_zero_summary::{Gen0Summary, add_gen0};

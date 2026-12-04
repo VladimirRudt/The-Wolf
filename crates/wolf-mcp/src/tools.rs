@@ -332,10 +332,7 @@ fn get_series(ctx: &Context, args: &Value) -> Result<String, ToolError> {
     let min = points.iter().map(|p| p.value).fold(f64::MAX, f64::min);
     let max = points.iter().map(|p| p.value).fold(f64::MIN, f64::max);
     let last = points.last().expect("non-empty").value;
-    lines.push(format!(
-        "min {:.2}  max {:.2}  last {:.2}",
-        min, max, last
-    ));
+    lines.push(format!("min {:.2}  max {:.2}  last {:.2}", min, max, last));
     for point in downsample(&points, max_points) {
         lines.push(format!("{}  {:.2}", clock(&point.ts), point.value));
     }
@@ -361,7 +358,12 @@ fn list_events(ctx: &Context, args: &Value) -> Result<String, ToolError> {
             continue;
         }
         let detail = serde_json::to_string(&event.data).unwrap_or_default();
-        lines.push(format!("{}  {:<24} {}", clock(&event.ts), event.kind, detail));
+        lines.push(format!(
+            "{}  {:<24} {}",
+            clock(&event.ts),
+            event.kind,
+            detail
+        ));
         if lines.len() >= limit {
             break;
         }
@@ -628,7 +630,10 @@ fn take_snapshot(ctx: &Context, args: &Value) -> Result<String, ToolError> {
         }
         status => Err(execution(format!(
             "snapshot {status:?}: {}",
-            report.result.message.unwrap_or_else(|| "no message".to_owned())
+            report
+                .result
+                .message
+                .unwrap_or_else(|| "no message".to_owned())
         ))),
     }
 }
@@ -726,8 +731,7 @@ fn downsample(points: &[wolf_contract::Point], max: usize) -> Vec<wolf_contract:
 fn budget(lines: Vec<String>) -> String {
     let total = lines.len();
     let mut out = String::new();
-    let mut kept = 0;
-    for line in lines {
+    for (kept, line) in lines.into_iter().enumerate() {
         if out.len() + line.len() + 1 > TEXT_BUDGET && kept > 0 {
             let _ = write!(
                 out,
@@ -737,7 +741,6 @@ fn budget(lines: Vec<String>) -> String {
             return out;
         }
         let _ = writeln!(out, "{line}");
-        kept += 1;
     }
     out.trim_end().to_owned()
 }

@@ -50,6 +50,12 @@ struct GcRecord {
     created_at: i64,
 }
 
+impl GcRecord {
+    fn is_background(&self) -> bool {
+        self.background || self.start.is_some_and(|s| s.kind == GcKind::Background)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Start {
     qpc: i64,
@@ -253,9 +259,7 @@ impl GcCorrelator {
     }
 
     fn is_background(&self, number: u32) -> bool {
-        self.gcs
-            .get(&number)
-            .is_some_and(|r| r.background || r.start.is_some_and(|s| s.kind == GcKind::Background))
+        self.gcs.get(&number).is_some_and(GcRecord::is_background)
     }
 
     fn emit_if_complete(
@@ -303,15 +307,9 @@ impl GcCorrelator {
         let ticks = |seconds: i64| seconds.saturating_mul(trace.qpc_frequency);
         let (limit, background_limit) = (ticks(STALE_AFTER_S), ticks(STALE_BACKGROUND_AFTER_S));
         let latest = self.latest_qpc;
-        let background: Vec<u32> = self
-            .gcs
-            .keys()
-            .copied()
-            .filter(|&n| self.is_background(n))
-            .collect();
         let before = self.gcs.len() + self.threads.len();
-        self.gcs.retain(|number, record| {
-            let limit = if background.contains(number) {
+        self.gcs.retain(|_, record| {
+            let limit = if record.is_background() {
                 background_limit
             } else {
                 limit

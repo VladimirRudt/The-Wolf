@@ -290,8 +290,12 @@ mod tests {
         }
     }
 
+    /// The five column arrays of a test sidecar (idom, retained, rev_offsets,
+    /// rev_targets, bfs_parent).
+    type TestColumns = (Vec<u32>, Vec<u64>, Vec<u64>, Vec<u32>, Vec<u32>);
+
     /// Object 0 references 1 and 2; 1 and 2 are also root-reachable directly.
-    fn columns() -> (Vec<u32>, Vec<u64>, Vec<u64>, Vec<u32>, Vec<u32>) {
+    fn columns() -> TestColumns {
         let idom = vec![VIRTUAL_ROOT, 0, 0];
         let retained = vec![100, 24, 40];
         let rev_offsets = vec![0, 0, 1, 2];

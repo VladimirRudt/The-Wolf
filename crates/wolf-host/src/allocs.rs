@@ -6,10 +6,13 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wolf_dotnet::{AllocAggregator, ResolvedAlloc, SymbolTable};
+use wolf_dotnet::{
+    AllocAggregator, AllocEvent, Decoded, ResolvedAlloc, SymbolTable, decode_alloc_event,
+};
 use wolf_nettrace::NettraceParser;
 
-use crate::attach::{alloc_session_config, attach};
+use crate::attach::{alloc_session_config, connect};
+use crate::stream::{Flow, Pump, StreamEnd, read_stream};
 use crate::{Error, Result};
 
 /// What one sampling run produced.
@@ -75,8 +78,8 @@ pub fn capture_allocs(
     duration: Duration,
     handle: &tokio::runtime::Handle,
 ) -> Result<AllocCapture> {
-    let attached = attach(pid, handle)?;
-    let session = attached.client.start_session(&alloc_session_config())?;
+    let client = connect(pid)?;
+    let session = client.start_session(&alloc_session_config())?;
     let session_id = session.id();
 
     let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -89,7 +92,7 @@ pub fn capture_allocs(
         thread::sleep(Duration::from_millis(100));
     }
     // The stop makes the runtime emit the rundown (method names) and close the stream.
-    let _ = handle.block_on(attached.client.stop_session(session_id));
+    let _ = handle.block_on(client.stop_session(session_id));
     let capture = done_rx
         .recv_timeout(Duration::from_secs(30))
         .map_err(|_| Error::Snapshot("rundown did not complete".into()))?;
@@ -113,18 +116,14 @@ fn run_read(session: &mut wolf_ipc::EventSession) -> Result<AllocCapture> {
     let mut methods = 0u64;
     let mut rundown_events = 0u64;
     let mut ring = AllocRing::new(3600);
-    loop {
-        let n = session.read_chunk(parser.spare())?;
-        if n == 0 {
-            break;
-        }
-        let result = parser.commit(n, |event| {
+    let end = read_stream(session, &mut parser, &mut |pump| {
+        if let Pump::Event(event) = pump {
             if event.metadata.provider == "Microsoft-Windows-DotNETRuntimeRundown" {
                 rundown_events += 1;
             }
-            if let wolf_dotnet::Decoded::Value(wolf_dotnet::AllocEvent::Tick(tick)) =
-                wolf_dotnet::decode_alloc_event(&event)
-            {
+            // One decode per event; the aggregator consumes the decoded value.
+            let decoded = decode_alloc_event(&event);
+            if let Decoded::Value(AllocEvent::Tick(tick)) = &decoded {
                 let ts = first_ts.get_or_insert(event.time_utc_ns());
                 let second = ((event.time_utc_ns() - *ts) / 1_000_000_000) as u64;
                 let (small, large) = if tick.large {
@@ -134,16 +133,17 @@ fn run_read(session: &mut wolf_ipc::EventSession) -> Result<AllocCapture> {
                 };
                 ring.record(second, small, large);
             }
-            if let wolf_dotnet::Decoded::Value(wolf_dotnet::AllocEvent::Method(_)) =
-                wolf_dotnet::decode_alloc_event(&event)
-            {
+            if matches!(decoded, Decoded::Value(AllocEvent::Method(_))) {
                 methods += 1;
             }
-            aggregator.on_event(&event, &mut symbols);
-        });
-        if let Err(error) = result {
-            return Err(Error::Parse(error));
+            aggregator.on_decoded(decoded, event.stack, &mut symbols);
         }
+        Flow::Continue
+    });
+    match end {
+        StreamEnd::StreamClosed | StreamEnd::Stopped => {}
+        StreamEnd::ParseError(error) => return Err(Error::Parse(error)),
+        StreamEnd::Io(error) => return Err(Error::Io(error)),
     }
     symbols.finish();
     Ok(AllocCapture {

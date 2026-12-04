@@ -171,9 +171,16 @@ pub struct AllocRow {
 }
 
 impl AllocAggregator {
-    /// Feeds one event: ticks accumulate, method loads go into `symbols`.
-    pub fn on_event(&mut self, event: &Event<'_>, symbols: &mut SymbolTable) {
-        match decode_alloc_event(event) {
+    /// Feeds one decoded event (from [`decode_alloc_event`], which the caller runs once
+    /// per event — tick payloads carry strings, so decoding twice would double the
+    /// allocations): ticks accumulate, method loads go into `symbols`.
+    pub fn on_decoded(
+        &mut self,
+        decoded: Decoded<AllocEvent>,
+        stack: &[u64],
+        symbols: &mut SymbolTable,
+    ) {
+        match decoded {
             Decoded::Value(AllocEvent::Tick(tick)) => {
                 self.ticks += 1;
                 if tick.large {
@@ -182,7 +189,7 @@ impl AllocAggregator {
                     self.small_bytes += tick.amount;
                 }
                 self.rows
-                    .entry((tick.type_name, event.stack.to_vec().into_boxed_slice()))
+                    .entry((tick.type_name, stack.to_vec().into_boxed_slice()))
                     .or_default()
                     .add(tick.amount);
             }
@@ -322,12 +329,28 @@ mod tests {
     #[test]
     fn aggregates_by_type_and_stack() {
         let mut aggregator = AllocAggregator::default();
-        aggregator.rows.entry(("App.Order".to_owned(), vec![1u64, 0x100].into_boxed_slice())).or_default().add(100);
-        aggregator.rows.entry(("App.Order".to_owned(), vec![1u64, 0x100].into_boxed_slice())).or_default().add(200);
-        aggregator.rows.entry(("App.Line".to_owned(), vec![3u64].into_boxed_slice())).or_default().add(50);
+        aggregator
+            .rows
+            .entry(("App.Order".to_owned(), vec![1u64, 0x100].into_boxed_slice()))
+            .or_default()
+            .add(100);
+        aggregator
+            .rows
+            .entry(("App.Order".to_owned(), vec![1u64, 0x100].into_boxed_slice()))
+            .or_default()
+            .add(200);
+        aggregator
+            .rows
+            .entry(("App.Line".to_owned(), vec![3u64].into_boxed_slice()))
+            .or_default()
+            .add(50);
 
         let mut symbols = SymbolTable::default();
-        symbols.insert(MethodLoad { start: 1, size: 10, name: "A.f".to_owned() });
+        symbols.insert(MethodLoad {
+            start: 1,
+            size: 10,
+            name: "A.f".to_owned(),
+        });
         symbols.finish();
         let rows = aggregator.resolve(&symbols);
         assert_eq!(rows.len(), 2);

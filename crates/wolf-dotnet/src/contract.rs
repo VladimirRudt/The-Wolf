@@ -261,26 +261,6 @@ fn gc_data(gc: &GcCompleted) -> Map<String, Value> {
     data
 }
 
-impl ContractMapper for Gen0Summary {
-    fn to_events(&self, target: &TargetId, consume: &mut impl FnMut(Event)) {
-        consume(Event {
-            ts: Timestamp::from_nanos(self.start_utc_ns),
-            target: target.clone(),
-            kind: GEN0_SUMMARY_EVENT.to_owned(),
-            data: summary_data(self),
-        })
-    }
-
-    fn to_points(&self, series_ids: &GcSeriesIds, consume: &mut impl FnMut(Point)) {
-        consume_points(
-            series_ids,
-            Timestamp::from_nanos(self.end_utc_ns),
-            &self.heap,
-            consume,
-        );
-    }
-}
-
 fn summary_data(summary: &Gen0Summary) -> Map<String, Value> {
     let mut data = Map::new();
     data.insert("count".into(), summary.count.into());
@@ -329,14 +309,7 @@ fn ms(ns: i64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ec_events::{EcString, EcStringPool};
     use crate::gc::{GcKind, GcReason};
-
-    fn pooled(pool: &EcStringPool, text: &str) -> EcString {
-        let mut s = pool.rent();
-        s.set_str(text);
-        s
-    }
 
     #[test]
     fn gc_becomes_an_event_and_thirteen_points() {
@@ -398,7 +371,6 @@ mod tests {
     fn counter_samples_become_catalogue_points() {
         let target: TargetId = "pid:4812.1760843645@srv-a".parse().expect("target");
         let series = EcSeries::new(target);
-        let pool = EcStringPool::new();
         assert_eq!(series.descriptors().len(), 5);
         let ts = Timestamp::from_nanos(1_307_360_320_270_000_000);
         let metric_of = |point: &Point| {
@@ -413,12 +385,12 @@ mod tests {
 
         // gc-heap-size, published in MB (1,000,000 bytes), becomes bytes on dotnet.heap.total.
         let heap = EcEvent {
-            name: pooled(&pool, "gc-heap-size"),
+            name: "gc-heap-size".to_owned(),
             counter_type: CounterType::Mean,
             interval_sec: 1.0119938,
             mean: Some(71.753_704),
             increment: None,
-            display_units: pooled(&pool, "MB"),
+            display_units: "MB".to_owned(),
         };
         let point = series.point(ts, &heap).expect("heap point");
         assert_eq!(point.value, 71_753_704.0);
@@ -426,12 +398,12 @@ mod tests {
 
         // alloc-rate is a Sum counter: the point is bytes/s (increment / interval).
         let alloc = EcEvent {
-            name: pooled(&pool, "alloc-rate"),
+            name: "alloc-rate".to_owned(),
             counter_type: CounterType::Sum,
             interval_sec: 1.0119938,
             mean: None,
             increment: Some(57_133_600.0),
-            display_units: pooled(&pool, "B"),
+            display_units: "B".to_owned(),
         };
         let point = series.point(ts, &alloc).expect("alloc point");
         assert_eq!(metric_of(&point), ALLOC_RATE);
@@ -439,12 +411,12 @@ mod tests {
 
         // Counters the catalogue doesn't track, wrong types and broken intervals are skipped.
         let untracked = EcEvent {
-            name: pooled(&pool, "gen-0-gc-count"),
+            name: "gen-0-gc-count".to_owned(),
             counter_type: CounterType::Sum,
             interval_sec: 1.0119938,
             mean: None,
             increment: Some(4.0),
-            display_units: pooled(&pool, ""),
+            display_units: String::new(),
         };
         assert_eq!(series.point(ts, &untracked), None);
         let wrong_type = EcEvent {
@@ -463,30 +435,26 @@ mod tests {
     fn heap_total_bytes_use_the_declared_unit() {
         let target: TargetId = "pid:4812.1760843645@srv-a".parse().expect("target");
         let series = EcSeries::new(target);
-        let pool = EcStringPool::new();
         let ts = Timestamp::from_nanos(0);
         for (units, factor) in [("B", 1.0), ("MB", 1_000_000.0)] {
             let counter = EcEvent {
-                name: pooled(&pool, "gc-committed"),
+                name: "gc-committed".to_owned(),
                 counter_type: CounterType::Mean,
                 interval_sec: 1.0,
                 mean: Some(88.981_504),
                 increment: None,
-                display_units: pooled(&pool, units),
+                display_units: units.to_owned(),
             };
             let point = series.point(ts, &counter).expect("point");
             assert_eq!(point.value, 88.981_504 * factor, "{units}");
         }
         let unknown_units = EcEvent {
-            display_units: pooled(&pool, "MiB"),
-            ..EcEvent {
-                name: pooled(&pool, "gc-heap-size"),
-                counter_type: CounterType::Mean,
-                interval_sec: 1.0,
-                mean: Some(1.0),
-                increment: None,
-                display_units: pooled(&pool, ""),
-            }
+            name: "gc-heap-size".to_owned(),
+            counter_type: CounterType::Mean,
+            interval_sec: 1.0,
+            mean: Some(1.0),
+            increment: None,
+            display_units: "MiB".to_owned(),
         };
         assert_eq!(series.point(ts, &unknown_units), None);
     }

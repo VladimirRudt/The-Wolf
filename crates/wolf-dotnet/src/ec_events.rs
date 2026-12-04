@@ -8,26 +8,13 @@
 //! differs per runtime version and is not used; the layouts are told apart by the
 //! `CounterType` string plus an exact-consumption check. A payload that matches neither
 //! (layout drift, corruption) is counted, never misread.
-//!
-//! Counter samples arrive several times a second per target, so decoding allocates
-//! nothing per event: fields [`EcEvent`] keeps are written into buffers rented from an
-//! [`EcStringPool`] (returned automatically on drop), and the rest are scanned past
-//! in place.
 
-use std::fmt;
-use std::sync::Arc;
-
-use crossbeam_queue::ArrayQueue;
 use wolf_nettrace::Event;
 
 use crate::events_decoding::Decoded;
 
 const EVENT_COUNTERS_PROVIDER: &str = "System.Runtime";
 const EVENT_COUNTERS_NAME: &str = "EventCounters";
-
-/// The most buffers kept for reuse. A burst beyond this returns its buffers to the
-/// allocator instead of the pool, so a stuck consumer cannot grow memory without bound.
-const POOL_CAPACITY: usize = 256;
 
 /// How the counter reports its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,110 +26,11 @@ pub enum CounterType {
     Sum,
 }
 
-/// Reusable `String` buffers for decoded counter fields. Renting avoids an allocation
-/// per field per event; buffers return to the pool automatically when the [`EcString`]
-/// drops, on any thread. The pool is a bounded lock-free queue (crossbeam `ArrayQueue`):
-/// one per collector is enough, and [`POOL_CAPACITY`] caps how much a slow consumer can
-/// pin.
-#[derive(Debug, Clone)]
-pub struct EcStringPool {
-    free: Arc<ArrayQueue<String>>,
-}
-
-impl EcStringPool {
-    pub fn new() -> Self {
-        Self {
-            free: Arc::new(ArrayQueue::new(POOL_CAPACITY)),
-        }
-    }
-
-    /// A buffer for one decoded field; allocates only while the pool is cold.
-    pub(crate) fn rent(&self) -> EcString {
-        let inner = self.free.pop().unwrap_or_default();
-        EcString {
-            inner: Some(inner),
-            pool: Arc::clone(&self.free),
-        }
-    }
-}
-
-impl Default for EcStringPool {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// A `String` buffer rented from an [`EcStringPool`]; returns to the pool on drop.
-/// Compares and displays as its text. `clone` allocates like a normal `String` and the
-/// copy is pool-backed too.
-#[derive(Clone)]
-pub struct EcString {
-    inner: Option<String>,
-    pool: Arc<ArrayQueue<String>>,
-}
-
-impl EcString {
-    /// The decoded text.
-    pub fn as_str(&self) -> &str {
-        self.inner.as_deref().unwrap_or_default()
-    }
-
-    /// Overwrites the text (test helper for building expected events).
-    #[cfg(test)]
-    pub(crate) fn set_str(&mut self, text: &str) {
-        let inner = self.inner.get_or_insert_with(String::new);
-        inner.clear();
-        inner.push_str(text);
-    }
-}
-
-impl Drop for EcString {
-    fn drop(&mut self) {
-        if let Some(buf) = self.inner.take() {
-            // A full pool hands the buffer back to the allocator; the cap stands.
-            let _ = self.pool.push(buf);
-        }
-    }
-}
-
-impl AsRef<str> for EcString {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl PartialEq for EcString {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl PartialEq<&str> for EcString {
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl Eq for EcString {}
-
-impl fmt::Display for EcString {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl fmt::Debug for EcString {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("EcString").field(&self.as_str()).finish()
-    }
-}
-
-/// One `System.Runtime` counter sample. The strings are rented from an
-/// [`EcStringPool`] and return there when the event is dropped.
+/// One `System.Runtime` counter sample.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EcEvent {
     /// The runtime's counter name, e.g. `gc-heap-size`.
-    pub name: EcString,
+    pub name: String,
     /// Which value field is set: `Mean` → `mean`, `Sum` → `increment`.
     pub counter_type: CounterType,
     /// The reporting interval as measured by the runtime (can jitter around 1 s).
@@ -153,24 +41,24 @@ pub struct EcEvent {
     pub increment: Option<f64>,
     /// Display units from the runtime, e.g. `MB`, `B`, `%` (empty if none). What the
     /// value is scaled in; see `RuntimeEventSource` (MB here is 1,000,000 bytes).
-    pub display_units: EcString,
+    pub display_units: String,
 }
 
 /// Decodes one parsed event; non-`System.Runtime`/non-`EventCounters` events are
-/// [`Decoded::Other`]. `pool` provides the strings of the decoded sample.
-pub fn decode_counter(event: &Event<'_>, pool: &EcStringPool) -> Decoded<EcEvent> {
+/// [`Decoded::Other`].
+pub fn decode_counter(event: &Event<'_>) -> Decoded<EcEvent> {
     let metadata = event.metadata;
     if metadata.provider != EVENT_COUNTERS_PROVIDER || metadata.name != EVENT_COUNTERS_NAME {
         return Decoded::Other;
     }
-    decode_payload(event.payload, pool)
+    decode_payload(event.payload)
 }
 
-fn decode_payload(payload: &[u8], pool: &EcStringPool) -> Decoded<EcEvent> {
-    if let Some(ec) = parse(payload, CounterType::Mean, pool) {
+fn decode_payload(payload: &[u8]) -> Decoded<EcEvent> {
+    if let Some(ec) = parse(payload, CounterType::Mean) {
         return Decoded::Value(ec);
     }
-    if let Some(ec) = parse(payload, CounterType::Sum, pool) {
+    if let Some(ec) = parse(payload, CounterType::Sum) {
         return Decoded::Value(ec);
     }
     Decoded::Unreadable
@@ -178,15 +66,13 @@ fn decode_payload(payload: &[u8], pool: &EcStringPool) -> Decoded<EcEvent> {
 
 /// Parses the payload as the layout of `counter_type`; `None` unless the `CounterType`
 /// string matches and the cursor ends exactly at the payload end.
-fn parse(payload: &[u8], counter_type: CounterType, pool: &EcStringPool) -> Option<EcEvent> {
+fn parse(payload: &[u8], counter_type: CounterType) -> Option<EcEvent> {
     let expected_type_text = match counter_type {
         CounterType::Mean => "Mean",
         CounterType::Sum => "Sum",
     };
-    let mut name = pool.rent();
-    let mut display_units = pool.rent();
     let mut cursor = Cursor::new(payload);
-    cursor.utf16z_into(&mut name)?;
+    let name = cursor.utf16z()?;
     cursor.utf16z_skip()?; // display name
     let (mean, increment) = match counter_type {
         CounterType::Mean => {
@@ -218,7 +104,7 @@ fn parse(payload: &[u8], counter_type: CounterType, pool: &EcStringPool) -> Opti
             cursor.utf16z_is(expected_type_text)?
         }
     };
-    cursor.utf16z_into(&mut display_units)?;
+    let display_units = cursor.utf16z()?;
     if !type_matches || !cursor.is_done() {
         return None;
     }
@@ -278,20 +164,15 @@ impl<'a> Cursor<'a> {
         Some(&self.payload[start..self.pos - 2])
     }
 
-    /// Reads a null-terminated UTF-16 field, decoding it into `out` (lossy on lone
-    /// surrogates, like `String::from_utf16_lossy`, so a weird string never rejects the
-    /// whole sample).
-    fn utf16z_into(&mut self, out: &mut EcString) -> Option<()> {
+    /// Reads a null-terminated UTF-16 field (lossy on lone surrogates, like
+    /// `String::from_utf16_lossy`, so a weird string never rejects the whole sample).
+    fn utf16z(&mut self) -> Option<String> {
         let span = self.utf16z_span()?;
-        let units = span
+        let units: Vec<u16> = span
             .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]));
-        let inner = out.inner.get_or_insert_with(String::new);
-        inner.clear();
-        for decoded in char::decode_utf16(units) {
-            inner.push(decoded.unwrap_or('\u{FFFD}'));
-        }
-        Some(())
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        Some(String::from_utf16_lossy(&units))
     }
 
     /// Moves past a null-terminated UTF-16 field without allocating.
@@ -337,8 +218,7 @@ mod tests {
 
     #[test]
     fn decodes_mean_counters_from_the_steady_recording() {
-        let pool = EcStringPool::new();
-        let Decoded::Value(ec) = decode_payload(&hex(GC_HEAP_SIZE), &pool) else {
+        let Decoded::Value(ec) = decode_payload(&hex(GC_HEAP_SIZE)) else {
             panic!("not a counter");
         };
         assert_eq!(ec.name, "gc-heap-size");
@@ -348,7 +228,7 @@ mod tests {
         assert_eq!(ec.increment, None);
         assert_eq!(ec.display_units, "MB");
 
-        let Decoded::Value(ec) = decode_payload(&hex(THREADPOOL_QUEUE_LENGTH), &pool) else {
+        let Decoded::Value(ec) = decode_payload(&hex(THREADPOOL_QUEUE_LENGTH)) else {
             panic!("not a counter");
         };
         assert_eq!(ec.name, "threadpool-queue-length");
@@ -358,8 +238,7 @@ mod tests {
 
     #[test]
     fn decodes_incrementing_counters_from_the_steady_recording() {
-        let pool = EcStringPool::new();
-        let Decoded::Value(ec) = decode_payload(&hex(GEN_0_GC_COUNT), &pool) else {
+        let Decoded::Value(ec) = decode_payload(&hex(GEN_0_GC_COUNT)) else {
             panic!("not a counter");
         };
         assert_eq!(ec.name, "gen-0-gc-count");
@@ -372,36 +251,34 @@ mod tests {
 
     #[test]
     fn layouts_are_told_apart_not_misread() {
-        let pool = EcStringPool::new();
         // A Sum payload does not parse as Mean and vice versa.
         assert_eq!(
-            decode_payload(&hex(GEN_0_GC_COUNT), &pool),
+            decode_payload(&hex(GEN_0_GC_COUNT)),
             Decoded::Value(EcEvent {
-                name: pooled(&pool, "gen-0-gc-count"),
+                name: "gen-0-gc-count".to_owned(),
                 counter_type: CounterType::Sum,
                 interval_sec: INTERVAL_SEC,
                 mean: None,
                 increment: Some(4.0),
-                display_units: pooled(&pool, ""),
+                display_units: String::new(),
             })
         );
         // Swapped CounterType text rejects the layout.
         let mut wrong_type = hex(GC_HEAP_SIZE);
         let pos = GC_HEAP_SIZE.find("4d00650061006e00").expect("Mean text") / 2;
         wrong_type[pos] = b'X';
-        assert_eq!(decode_payload(&wrong_type, &pool), Decoded::Unreadable);
+        assert_eq!(decode_payload(&wrong_type), Decoded::Unreadable);
     }
 
     #[test]
     fn trailing_garbage_and_truncation_are_unreadable() {
-        let pool = EcStringPool::new();
         let mut trailing = hex(THREADPOOL_QUEUE_LENGTH);
         trailing.extend_from_slice(&[0xAB; 4]);
-        assert_eq!(decode_payload(&trailing, &pool), Decoded::Unreadable);
+        assert_eq!(decode_payload(&trailing), Decoded::Unreadable);
 
         for cut in [0, 20, 60, 100] {
             assert_eq!(
-                decode_payload(&hex(GC_HEAP_SIZE)[..cut], &pool),
+                decode_payload(&hex(GC_HEAP_SIZE)[..cut]),
                 Decoded::Unreadable,
                 "cut at {cut}"
             );
@@ -411,57 +288,10 @@ mod tests {
     #[test]
     fn fractional_mb_means_keep_full_precision() {
         // dotnet-counters shows "Working Set (MB) 118.890496"; the catalogue wants bytes.
-        let pool = EcStringPool::new();
-        let Decoded::Value(ec) = decode_payload(&hex(WORKING_SET), &pool) else {
+        let Decoded::Value(ec) = decode_payload(&hex(WORKING_SET)) else {
             panic!("not a counter");
         };
         assert!((ec.mean.expect("mean") - 118.890_496).abs() < 1e-9);
         assert_eq!(ec.display_units, "MB");
-    }
-
-    #[test]
-    fn strings_return_to_the_pool_and_are_reused() {
-        let pool = EcStringPool::new();
-        {
-            let Decoded::Value(ec) = decode_payload(&hex(GC_HEAP_SIZE), &pool) else {
-                panic!("not a counter");
-            };
-            assert_eq!(ec.name, "gc-heap-size");
-        }
-        // Both strings returned on drop…
-        assert_eq!(pool.free.len(), 2, "both strings returned to the pool");
-
-        // …and the next decode rents them again instead of allocating.
-        let Decoded::Value(ec) = decode_payload(&hex(WORKING_SET), &pool) else {
-            panic!("not a counter");
-        };
-        assert_eq!(ec.name, "working-set");
-        assert_eq!(pool.free.len(), 0, "both buffers rented again");
-    }
-
-    #[test]
-    fn a_full_pool_hands_surplus_buffers_to_the_allocator() {
-        let pool = EcStringPool::new();
-        let mut held = Vec::new();
-        for _ in 0..POOL_CAPACITY / 2 {
-            held.push(decode_payload(&hex(GC_HEAP_SIZE), &pool));
-        }
-        assert_eq!(pool.free.len(), 0, "all buffers rented");
-
-        drop(held);
-        assert_eq!(pool.free.len(), POOL_CAPACITY, "pool filled to its cap");
-
-        // One buffer beyond the cap is not retained: back to the allocator.
-        let one = pooled(&pool, "x"); // rent: cap - 1
-        let clone = one.clone(); // a fresh buffer, never rented from the pool
-        drop(one); // returns: cap
-        drop(clone); // full: handed to the allocator
-        assert_eq!(pool.free.len(), POOL_CAPACITY, "cap holds");
-    }
-
-    fn pooled(pool: &EcStringPool, text: &str) -> EcString {
-        let mut s = pool.rent();
-        s.set_str(text);
-        s
     }
 }

@@ -65,9 +65,7 @@ fn dispatch(ctx: &Context, line: &str) -> Option<Value> {
     let id = request.get("id").cloned();
     let method = request.get("method").and_then(Value::as_str);
     // No `id` means a notification (`notifications/initialized`, ...) — never answered.
-    let Some(id) = id else {
-        return None;
-    };
+    let id = id?;
     let Some(method) = method else {
         return Some(error(id, -32600, "invalid request: no method"));
     };
@@ -173,7 +171,10 @@ mod tests {
     #[test]
     fn tools_are_listed_and_callable() {
         let (_dir, _rt, ctx) = test_context();
-        let list = call_json(&ctx, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+        let list = call_json(
+            &ctx,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        );
         let tools = list["result"]["tools"].as_array().expect("tools array");
         assert!(
             tools.len() >= 10,
@@ -213,7 +214,13 @@ mod tests {
     #[test]
     fn notifications_get_no_answer() {
         let (_dir, _rt, ctx) = test_context();
-        assert!(dispatch(&ctx, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+        assert!(
+            dispatch(
+                &ctx,
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+            )
+            .is_none()
+        );
     }
 
     #[test]

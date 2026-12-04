@@ -84,14 +84,20 @@ pub struct Attached {
     pub ec: EcSeries,
 }
 
-/// Finds pid's endpoint and learns the process. `handle` drives the request/response part
-/// (ProcessInfo); session streaming is blocking and stays off the runtime (D13).
-pub fn attach(pid: u32, handle: &tokio::runtime::Handle) -> Result<Attached> {
+/// Finds pid's endpoint and opens its diagnostics client — all a one-shot session (heap
+/// dump, allocation sampling) needs: no process info, no target id, no series.
+pub fn connect(pid: u32) -> Result<DiagnosticsClient> {
     let endpoint = discover()?
         .into_iter()
         .find(|endpoint| endpoint.pid == pid)
         .ok_or(Error::NoEndpoint(pid))?;
-    let client = DiagnosticsClient::new(endpoint);
+    Ok(DiagnosticsClient::new(endpoint))
+}
+
+/// Finds pid's endpoint and learns the process. `handle` drives the request/response part
+/// (ProcessInfo); session streaming is blocking and stays off the runtime (D13).
+pub fn attach(pid: u32, handle: &tokio::runtime::Handle) -> Result<Attached> {
+    let client = connect(pid)?;
     let info = handle.block_on(client.process_info())?.clone();
     let id = target_id(pid)?;
     Ok(Attached {

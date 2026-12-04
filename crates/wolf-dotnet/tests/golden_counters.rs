@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use wolf_contract::Timestamp;
-use wolf_dotnet::{Decoded, EcSeries, EcStringPool, decode_counter};
+use wolf_dotnet::{Decoded, EcSeries, decode_counter};
 use wolf_nettrace::NettraceParser;
 
 fn recordings() -> Vec<(PathBuf, PathBuf)> {
@@ -57,7 +57,6 @@ fn recordings_match_traceevent_counter_values() {
         let stream = std::fs::read(&path).expect("recording");
         let mut parser = NettraceParser::new();
         let series = EcSeries::new("pid:4812.1760843645@srv-a".parse().expect("target"));
-        let pool = EcStringPool::new();
         let mut unreadable = 0u64;
         let mut actual: Vec<String> = Vec::new();
         let mut rest = &stream[..];
@@ -67,7 +66,7 @@ fn recordings_match_traceevent_counter_values() {
             spare[..n].copy_from_slice(&rest[..n]);
             rest = &rest[n..];
             parser
-                .commit(n, |event| match decode_counter(&event, &pool) {
+                .commit(n, |event| match decode_counter(&event) {
                     Decoded::Other => {}
                     Decoded::Unreadable => unreadable += 1,
                     Decoded::Value(counter) => {

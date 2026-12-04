@@ -461,11 +461,7 @@ mod tests {
         let stream = StreamBuilder::new()
             .block("MetadataBlock", 2, &gc_metadata())
             .block("StackBlock", 2, &stack_block(1, &[&[0xAAAA, 0xBBBB]]))
-            .block(
-                "EventBlock",
-                2,
-                &event_block(&[stacked, plain]),
-            )
+            .block("EventBlock", 2, &event_block(&[stacked, plain]))
             .end();
         let (seen, parser) = parse(&stream, 3);
         let seen = seen.expect("parse");
