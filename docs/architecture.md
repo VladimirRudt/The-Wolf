@@ -140,6 +140,18 @@ The store is one file, `storage.duckdb`, inside the host's `--db` directory. The
 - Reads go through a **query layer** (`QueryStore`): an in-memory connection that ATTACHes the file read-only. DuckDB allows either one writer or many readers, so the query layer is used after the host stops or against a copy; while the host runs, reads go through the writer thread (`StoreOp::Query`) until the MCP server (P4) brokers live reads.
 - Deleted rows free space inside the file for reuse; the file never shrinks — and since nothing is deleted, that never comes up.
 
+### 4.2 Scaling envelope
+
+What one host spends, and where the walls are. The rule: **RAM and CPU grow with *live* targets and the *current* event rate, never with uptime or lifetime attach count.**
+
+- **Fixed:** 4 threads (main/supervise, `wolf-store`, `wolf-process`, `wolf-runtime`) + `wolf-web` in watch mode.
+- **Per attached target:** one session thread, a fixed 256 KiB parser buffer, a few KB of decode state, ~35 points/s into the writer queue, 1–2 OS calls/s from the sampler. Per-target cost is constant in uptime.
+- **Overload path:** writer queue full → session threads block → the runtime's EventPipe buffer fills → the runtime drops events → the parser counts the sequence gaps (`dropped_events`). Overload shows up in self-telemetry; nothing in the host grows because of it.
+- **Everything that accumulates has a sweep:** the GC correlator's incomplete entries are dropped when stale (on completion *and* every 1024 GC events — completion alone is not guaranteed under event loss); the sampler sweeps dead targets (~1/min); watch mode reclaims detached session contexts and the dashboard's tapped state on `target.detached`; chart histories and the GC log are capped rings.
+- **Captures are admissions-controlled:** heap snapshots via the safety limits (`collector-dotnet.md` §6.1), allocation runs one-per-target with a 5-minute cap — the two expensive session kinds can never stack on a target.
+- **The walls:** the writer thread's DuckDB appender sustains ~100k simple rows/s against ~35 rows/s/target, and thread-per-session plus per-target OS sampling get uncomfortable first — the design envelope is **order 10² targets per host**. Beyond that, shard by host behind the same `Storage` trait (`docs/scalability-notes.md`); do not enlarge buffers.
+- **The deliberate exceptions:** the store file (no retention, D14) and `.briefcase` artifacts grow linearly with uptime × targets — that growth is the product, not a leak.
+
 ---
 
 ## 5. Memory model shown to users (dotMemory-like)

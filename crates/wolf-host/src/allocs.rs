@@ -71,13 +71,19 @@ impl AllocRing {
     }
 }
 
-/// Samples allocations of `pid` for `duration`. Blocks for `duration` plus the rundown
-/// (a few seconds); the telemetry session, if any, is unaffected.
+/// Longest one sampling run: the session is Verbose with stackwalks — the most expensive
+/// session kind for the target — so a mistyped duration must not run for hours.
+const MAX_DURATION: Duration = Duration::from_secs(300);
+
+/// Samples allocations of `pid` for `duration` (capped at [`MAX_DURATION`]). Blocks for
+/// `duration` plus the rundown (a few seconds); the telemetry session, if any, is
+/// unaffected.
 pub fn capture_allocs(
     pid: u32,
     duration: Duration,
     handle: &tokio::runtime::Handle,
 ) -> Result<AllocCapture> {
+    let duration = duration.min(MAX_DURATION);
     let client = connect(pid)?;
     let session = client.start_session(&alloc_session_config())?;
     let session_id = session.id();

@@ -22,6 +22,12 @@ const STALE_AFTER_S: i64 = 60;
 /// A background GC can run for a long time on a large heap.
 const STALE_BACKGROUND_AFTER_S: i64 = 600;
 
+/// Stale entries are also swept every this many decoded GC events, not only when a GC
+/// completes: completion needs `GCHeapStats`, so when those are the events the runtime
+/// sheds under load, no GC completes and completion-only cleanup never runs — the maps
+/// would grow per `GCStart` exactly when the target is overloaded.
+const SWEEP_EVERY_EVENTS: u32 = 1024;
+
 /// Counters for self-telemetry.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -93,6 +99,8 @@ pub struct GcCorrelator {
     threads: HashMap<u64, ThreadState>,
     /// Newest timestamp of any GC event, for staleness.
     latest_qpc: i64,
+    /// Decoded GC events since the last periodic sweep ([`SWEEP_EVERY_EVENTS`]).
+    since_sweep: u32,
     stats: CorrelatorStats,
 }
 
@@ -132,6 +140,11 @@ impl GcCorrelator {
         on_gc: &mut impl FnMut(GcCompleted),
     ) {
         self.latest_qpc = self.latest_qpc.max(qpc);
+        self.since_sweep += 1;
+        if self.since_sweep >= SWEEP_EVERY_EVENTS {
+            self.since_sweep = 0;
+            self.drop_stale(trace);
+        }
         let touched = match event {
             GcEvent::SuspendBegin { reason, count } => {
                 let prep_for = (reason == SUSPEND_FOR_GC_PREP).then_some(count);

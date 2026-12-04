@@ -93,6 +93,15 @@ impl Sampler {
         }
     }
 
+    /// Drops dead targets. Attaches are unbounded in watch mode (the process picker), so
+    /// without this the Vec — and the per-tick iteration over it — would grow with
+    /// lifetime attaches instead of live ones. Registrations are idempotent, so a target
+    /// re-attaching after a sweep registers again.
+    pub fn sweep(&mut self) {
+        self.targets
+            .retain(|target| target.active.load(Ordering::Relaxed));
+    }
+
     /// The sampling loop: every due, still-live target once.
     pub fn tick(&mut self, emit: &mut dyn FnMut(StoreOp)) {
         let now = Instant::now();
@@ -134,9 +143,12 @@ impl Sampler {
     pub fn run(mut self, rx: Receiver<ProcessIn>, tx: SyncSender<StoreOp>) -> Self {
         /// Idle sleep cap; sampling is due-checked every pass.
         const TICK: Duration = Duration::from_millis(100);
+        /// Dead targets are swept every 600 ticks (≈ 1 min).
+        const SWEEP_EVERY_TICKS: u32 = 600;
         let mut emit = |op| {
             let _ = tx.send(op);
         };
+        let mut ticks = 0u32;
         loop {
             match rx.recv_timeout(TICK) {
                 Ok(input) => self.handle(input, &mut emit),
@@ -147,6 +159,11 @@ impl Sampler {
                 self.handle(input, &mut emit);
             }
             self.tick(&mut emit);
+            ticks += 1;
+            if ticks >= SWEEP_EVERY_TICKS {
+                ticks = 0;
+                self.sweep();
+            }
         }
         self
     }

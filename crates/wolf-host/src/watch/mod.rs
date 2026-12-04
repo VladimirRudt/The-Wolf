@@ -195,6 +195,20 @@ impl Watch {
                 }
             }
             StoreOp::Event(event) => {
+                // A detached target's state is dropped: its history lives in the store,
+                // and in watch mode attaches are unbounded — the tap must not keep every
+                // ever-attached target (and its chart histories) forever. Re-attaching
+                // the same process re-registers and rebuilds the state.
+                if event.kind == "target.detached" {
+                    let mut state = lock(&self.state);
+                    if let Some(entry) = state.current.remove(&event.target) {
+                        for series in entry.series.keys() {
+                            state.owners.remove(series);
+                        }
+                    }
+                    state.targets.retain(|target| target != &event.target);
+                    return;
+                }
                 let line = match event.kind.as_str() {
                     "dotnet.gc" => format_gc(event),
                     "dotnet.gc.gen0.summary" => format_gen0(event),

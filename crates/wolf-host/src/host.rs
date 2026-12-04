@@ -8,6 +8,7 @@
 //! `wolf-runtime` thread driving tokio for request/response commands. The main thread
 //! attaches, then only supervises.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,6 +97,15 @@ struct TargetCtx {
     source: JoinHandle<()>,
 }
 
+/// Detached sessions folded away during supervision: watch mode attaches at runtime, so
+/// the ctx Vec must grow with live targets, not with lifetime attaches.
+#[derive(Debug, Default)]
+struct Reclaimed {
+    attached: usize,
+    detached: usize,
+    stats: SessionStatsSnapshot,
+}
+
 /// Heap-snapshot triggers from the watch view's `s` key: one shared manager so the
 /// §6.1 safety limits police every trigger, the tokio handle for IPC, and the artifact
 /// directory. Each capture runs on its own thread (it blocks for seconds); the view
@@ -106,6 +116,10 @@ pub(crate) struct Captures {
     handle: tokio::runtime::Handle,
     out_dir: PathBuf,
     writer_tx: SyncSender<StoreOp>,
+    /// Pids with an allocation capture in progress. Snapshots have the §6.1 manager;
+    /// alloc runs get the same admission idea in small: one per target at a time, so a
+    /// repeated command cannot stack Verbose stackwalk sessions on the target.
+    allocs: std::sync::Arc<std::sync::Mutex<HashSet<u32>>>,
 }
 
 /// What a view-triggered snapshot produced: the panel text and, on success, the
@@ -171,14 +185,30 @@ impl Captures {
             handle,
             out_dir: std::env::temp_dir(),
             writer_tx,
+            allocs: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
     }
 
     /// Starts one allocation-sampling run of `pid` for `seconds` (P3-2); the channel
-    /// yields the formatted report ([`crate::format_capture`]) exactly once. The
+    /// yields the formatted report ([`crate::format_capture`]) exactly once. One run per
+    /// target at a time — a second request is refused while the first is sampling. The
     /// sampling session is separate from the telemetry session, which is unaffected.
     pub(crate) fn start_allocs(&self, pid: u32, seconds: u64) -> mpsc::Receiver<CaptureResult> {
         let (tx, rx) = mpsc::channel();
+        {
+            let mut in_progress = self
+                .allocs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !in_progress.insert(pid) {
+                let _ = tx.send((
+                    format!("allocs {pid}: a capture of this target is already in progress"),
+                    None,
+                ));
+                return rx;
+            }
+        }
+        let in_progress = std::sync::Arc::clone(&self.allocs);
         let handle = self.handle.clone();
         let fallback = tx.clone();
         let spawned = std::thread::Builder::new()
@@ -188,9 +218,17 @@ impl Captures {
                     Ok(capture) => crate::format_capture(&capture, 15).join("\n"),
                     Err(error) => format!("allocs {pid}: {error}"),
                 };
+                in_progress
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&pid);
                 let _ = tx.send((text, None));
             });
         if let Err(error) = spawned {
+            self.allocs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&pid);
             let _ = fallback.send((
                 format!("could not start the sampling thread: {error}"),
                 None,
@@ -320,13 +358,23 @@ pub fn run(config: &HostConfig) -> Result<HostReport> {
     // on its own thread; the shared manager polices the §6.1 limits.
     let mut attach_rx = None;
     if config.watch {
+        // Snapshots land next to the store, not in the temp dir: temp is not reliably
+        // cleaned (Windows), and the artifacts should live as long as their index.
+        let out_dir = config.db_dir.join("snapshots");
+        if let Err(error) = std::fs::create_dir_all(&out_dir) {
+            eprintln!(
+                "mrwolf: could not create the snapshot directory {}: {error}",
+                out_dir.display()
+            );
+        }
         let captures = Captures {
             manager: std::sync::Arc::new(std::sync::Mutex::new(SnapshotManager::new(
                 SnapshotLimits::default(),
             ))),
             handle: handle.clone(),
-            out_dir: std::env::temp_dir(),
+            out_dir,
             writer_tx: writer_tx.clone(),
+            allocs: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
         };
         let watch = watch
             .clone()
@@ -352,7 +400,7 @@ pub fn run(config: &HostConfig) -> Result<HostReport> {
         }
     }
 
-    supervise(
+    let reclaimed = supervise(
         config,
         &stats,
         &writer_handle,
@@ -387,12 +435,15 @@ pub fn run(config: &HostConfig) -> Result<HostReport> {
         }
         Err(_) => eprintln!("mrwolf: writer thread panicked"),
     }
-    let attached = ctxs.len();
-    let detached = ctxs
-        .iter()
-        .filter(|ctx| ctx.flags.detached.load(Ordering::Relaxed))
-        .count();
-    let sources = SessionStatsSnapshot::total(ctxs.iter().map(|ctx| ctx.stats.snapshot()));
+    let attached = reclaimed.attached + ctxs.len();
+    let detached = reclaimed.detached
+        + ctxs
+            .iter()
+            .filter(|ctx| ctx.flags.detached.load(Ordering::Relaxed))
+            .count();
+    let sources = SessionStatsSnapshot::total(
+        std::iter::once(reclaimed.stats).chain(ctxs.iter().map(|ctx| ctx.stats.snapshot())),
+    );
     for ctx in ctxs {
         if ctx.source.join().is_err() {
             eprintln!("mrwolf: pid {}: session thread panicked", ctx.pid);
@@ -511,10 +562,14 @@ fn supervise(
     attach_rx: Option<&mpsc::Receiver<u32>>,
     sampler_tx: &SyncSender<ProcessIn>,
     writer_tx: &SyncSender<StoreOp>,
-) {
+) -> Reclaimed {
     let mut next_report = Instant::now() + config.report_interval;
+    let mut reclaimed = Reclaimed::default();
     let mut stopping = false;
     loop {
+        if config.watch {
+            reclaim(ctxs, &mut reclaimed);
+        }
         let now = Instant::now();
         if let Some(attach_rx) = attach_rx {
             while let Ok(pid) = attach_rx.try_recv() {
@@ -553,6 +608,29 @@ fn supervise(
     }
     // Let the web server's accept thread exit too (it watches the same flag).
     shutdown.store(true, Ordering::Relaxed);
+    reclaimed
+}
+
+/// Joins the finished session threads of detached targets and folds their counts into
+/// the running totals (called in watch mode only: non-watch mode stops when every target
+/// detaches, so its ctx Vec never grows).
+fn reclaim(ctxs: &mut Vec<TargetCtx>, reclaimed: &mut Reclaimed) {
+    let mut i = 0;
+    while i < ctxs.len() {
+        let done = ctxs[i].flags.detached.load(Ordering::Relaxed) && ctxs[i].source.is_finished();
+        if !done {
+            i += 1;
+            continue;
+        }
+        let ctx = ctxs.swap_remove(i);
+        reclaimed.attached += 1;
+        reclaimed.detached += 1;
+        reclaimed.stats =
+            SessionStatsSnapshot::total([reclaimed.stats, ctx.stats.snapshot()].into_iter());
+        if ctx.source.join().is_err() {
+            eprintln!("mrwolf: pid {}: session thread panicked", ctx.pid);
+        }
+    }
 }
 
 /// One report tick: self-telemetry into the writer, then — unless the watch view owns
