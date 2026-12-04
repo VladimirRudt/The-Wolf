@@ -134,12 +134,12 @@ fn run_read(session: &mut wolf_ipc::EventSession) -> Result<AllocCapture> {
                 };
                 ring.record(second, small, large);
             }
-        if let wolf_dotnet::Decoded::Value(wolf_dotnet::AllocEvent::Method(_)) =
-            wolf_dotnet::decode_alloc_event(&event)
-        {
-            methods += 1;
-        }
-        aggregator.on_event(&event, &mut symbols);
+            if let wolf_dotnet::Decoded::Value(wolf_dotnet::AllocEvent::Method(_)) =
+                wolf_dotnet::decode_alloc_event(&event)
+            {
+                methods += 1;
+            }
+            aggregator.on_event(&event, &mut symbols);
         });
         if let Err(error) = result {
             return Err(Error::Parse(error));
@@ -154,6 +154,86 @@ fn run_read(session: &mut wolf_ipc::EventSession) -> Result<AllocCapture> {
         rundown_events,
         unreadable: aggregator.unreadable,
     })
+}
+
+/// Formats one capture as display lines (the CLI's `allocs` output and the watch view's
+/// `allocs` command): header, per-second gen0/LOH estimate, top types, top stacks.
+pub fn format_capture(capture: &AllocCapture, top: usize) -> Vec<String> {
+    let mut lines = vec![format!(
+        "sampled {} ticks, {:.1} MB total, {} methods ({} rundown events){}",
+        capture.ticks,
+        capture.rows.iter().map(|r| r.row.bytes).sum::<u64>() as f64 / 1e6,
+        capture.methods,
+        capture.rundown_events,
+        if capture.unreadable > 0 {
+            format!(", {} unreadable events", capture.unreadable)
+        } else {
+            String::new()
+        },
+    )];
+
+    let per_second = capture.ring.per_second();
+    if !per_second.is_empty() {
+        lines.push(String::new());
+        lines.push("SAMPLED RATE (per second, gen0 / LOH)".to_owned());
+        for (second, small, large) in &per_second {
+            lines.push(format!(
+                "  +{second:>3}s  {:>8.1} / {:>8.1} MB",
+                *small as f64 / 1e6,
+                *large as f64 / 1e6,
+            ));
+        }
+    }
+
+    // Top types: aggregate the (type, stack) rows per type.
+    let mut by_type: std::collections::HashMap<&str, (u64, u64)> = std::collections::HashMap::new();
+    for row in &capture.rows {
+        let entry = by_type.entry(row.type_name.as_str()).or_default();
+        entry.0 += row.row.bytes;
+        entry.1 += row.row.samples;
+    }
+    let mut by_type: Vec<_> = by_type.into_iter().collect();
+    by_type.sort_by_key(|(_, (bytes, _))| std::cmp::Reverse(*bytes));
+    lines.push(String::new());
+    lines.push("TOP ALLOCATING TYPES".to_owned());
+    lines.push(format!("{:>12} {:>10}  TYPE", "BYTES", "SAMPLES"));
+    for (name, (bytes, samples)) in by_type.iter().take(top) {
+        lines.push(format!(
+            "{:>12} {:>10}  {}",
+            human_bytes(*bytes),
+            samples,
+            name
+        ));
+    }
+
+    lines.push(String::new());
+    lines.push("TOP STACKS".to_owned());
+    for row in capture.rows.iter().take(top) {
+        lines.push(format!(
+            "{:>12}  {}",
+            human_bytes(row.row.bytes),
+            row.type_name
+        ));
+        if row.frames.is_empty() {
+            lines.push("    (no stack)".to_owned());
+        }
+        for frame in &row.frames {
+            lines.push(format!("    {frame}"));
+        }
+    }
+    lines
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    const KIB: u64 = 1 << 10;
+    if bytes >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 #[cfg(test)]

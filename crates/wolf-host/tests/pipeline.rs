@@ -13,7 +13,7 @@ use wolf_host::{
     StoreOp, TargetFlags, Writer, WriterConfig,
 };
 use wolf_ipc::{ProcessInfo, SessionId};
-use wolf_storage::{Storage, Store};
+use wolf_storage::{ReadStore, Store};
 
 const BASE_NS: i64 = 1_760_843_645_000_000_000;
 

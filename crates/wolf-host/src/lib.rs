@@ -42,7 +42,7 @@ mod telemetry;
 mod watch;
 mod writer;
 
-pub use allocs::{AllocCapture, AllocRing, capture_allocs};
+pub use allocs::{AllocCapture, AllocRing, capture_allocs, format_capture};
 pub use attach::{
     Attached, alloc_session_config, attach, heap_dump_session_config, host_name, target_id,
     telemetry_session_config, type_flush_session_config,

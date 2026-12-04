@@ -19,7 +19,9 @@ use duckdb::{Connection, params};
 use wolf_contract::{Event, Point, SeriesDescriptor, SeriesId, TargetId, Timestamp, Unit};
 
 use crate::store::parse_target;
-use crate::{ArtifactRow, Error, Result, SnapshotTypeRow, Storage, TargetInfo};
+use crate::{
+    ArtifactRow, Error, ReadStore, Result, SeriesRow, SnapshotTypeRow, Storage, TargetInfo,
+};
 
 /// Scratch capacity beyond this is handed back to the allocator after a batch: one rogue
 /// payload (a huge `data` document) must not pin its allocation for the life of the store.
@@ -181,15 +183,7 @@ impl Store {
     }
 }
 
-impl Storage for Store {
-    fn register_target(&mut self, target: TargetId, first_seen: Timestamp) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO targets (id, first_seen_ns) VALUES (?, ?) ON CONFLICT DO NOTHING",
-            params![target.to_string(), first_seen.as_nanos()],
-        )?;
-        Ok(())
-    }
-
+impl ReadStore for Store {
     fn targets(&self) -> Result<Vec<TargetInfo>> {
         let mut stmt = self
             .conn
@@ -206,6 +200,143 @@ impl Storage for Store {
             });
         }
         Ok(targets)
+    }
+
+    fn series(&self) -> Result<Vec<SeriesRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, target, metric, labels, unit FROM series ORDER BY target, metric",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, target, metric, labels, unit) = row?;
+            out.push(SeriesRow {
+                id: SeriesId(id as u64),
+                target: parse_target(&target)?,
+                metric,
+                labels,
+                unit,
+            });
+        }
+        Ok(out)
+    }
+
+    fn points(&self, series: SeriesId, range: Range<Timestamp>) -> Result<Vec<Point>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ts_utc_ns, value FROM points
+             WHERE series_id = ? AND ts_utc_ns >= ? AND ts_utc_ns < ?
+             ORDER BY ts_utc_ns",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                series.0 as i64,
+                range.start.as_nanos(),
+                range.end.as_nanos()
+            ],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?)),
+        )?;
+        let mut points = Vec::new();
+        for row in rows {
+            let (ts, value) = row?;
+            points.push(Point {
+                series,
+                ts: Timestamp::from_nanos(ts),
+                value,
+            });
+        }
+        Ok(points)
+    }
+
+    fn events(&self, target: &TargetId, range: Range<Timestamp>) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ts_utc_ns, kind, data FROM events
+             WHERE target = ? AND ts_utc_ns >= ? AND ts_utc_ns < ?
+             ORDER BY ts_utc_ns",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                target.to_string(),
+                range.start.as_nanos(),
+                range.end.as_nanos()
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        let mut events = Vec::new();
+        for row in rows {
+            let (ts, kind, data) = row?;
+            events.push(Event {
+                ts: Timestamp::from_nanos(ts),
+                target: target.clone(),
+                kind,
+                data: serde_json::from_str(&data)?,
+            });
+        }
+        Ok(events)
+    }
+
+    fn artifacts(&self) -> Result<Vec<ArtifactRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, kind, target, ts_utc_ns, command_id, reason, size_bytes, objects, pause_ms
+             FROM artifacts ORDER BY ts_utc_ns DESC",
+        )?;
+        let rows = stmt.query_map([], raw_artifact_row)?;
+        let mut artifacts = Vec::new();
+        for row in rows {
+            artifacts.push(row?.try_into()?);
+        }
+        Ok(artifacts)
+    }
+
+    fn snapshot_types(&self, artifact: &str) -> Result<Vec<SnapshotTypeRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT artifact, type_name, objects, shallow_bytes, retained_bytes
+             FROM snapshot_types WHERE artifact = ? ORDER BY type_name",
+        )?;
+        let rows = stmt.query_map(params![artifact], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (artifact, type_name, objects, shallow_bytes, retained_bytes) = row?;
+            out.push(SnapshotTypeRow {
+                artifact,
+                type_name,
+                objects: objects as u64,
+                shallow_bytes: shallow_bytes as u64,
+                retained_bytes: retained_bytes.map(|bytes| bytes as u64),
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl Storage for Store {
+    fn register_target(&mut self, target: TargetId, first_seen: Timestamp) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO targets (id, first_seen_ns) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            params![target.to_string(), first_seen.as_nanos()],
+        )?;
+        Ok(())
     }
 
     fn register_series(&mut self, descriptors: &[SeriesDescriptor]) -> Result<()> {
@@ -268,65 +399,6 @@ impl Storage for Store {
         Ok(())
     }
 
-    fn points(&self, series: SeriesId, range: Range<Timestamp>) -> Result<Vec<Point>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT ts_utc_ns, value FROM points
-             WHERE series_id = ? AND ts_utc_ns >= ? AND ts_utc_ns < ?
-             ORDER BY ts_utc_ns",
-        )?;
-        let rows = stmt.query_map(
-            params![
-                series.0 as i64,
-                range.start.as_nanos(),
-                range.end.as_nanos()
-            ],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?)),
-        )?;
-        let mut points = Vec::new();
-        for row in rows {
-            let (ts, value) = row?;
-            points.push(Point {
-                series,
-                ts: Timestamp::from_nanos(ts),
-                value,
-            });
-        }
-        Ok(points)
-    }
-
-    fn events(&self, target: &TargetId, range: Range<Timestamp>) -> Result<Vec<Event>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT ts_utc_ns, kind, data FROM events
-             WHERE target = ? AND ts_utc_ns >= ? AND ts_utc_ns < ?
-             ORDER BY ts_utc_ns",
-        )?;
-        let rows = stmt.query_map(
-            params![
-                target.to_string(),
-                range.start.as_nanos(),
-                range.end.as_nanos()
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )?;
-        let mut events = Vec::new();
-        for row in rows {
-            let (ts, kind, data) = row?;
-            events.push(Event {
-                ts: Timestamp::from_nanos(ts),
-                target: target.clone(),
-                kind,
-                data: serde_json::from_str(&data)?,
-            });
-        }
-        Ok(events)
-    }
-
     fn index_artifact(&mut self, artifact: &ArtifactRow) -> Result<()> {
         self.conn.execute(
             "INSERT INTO artifacts
@@ -345,19 +417,6 @@ impl Storage for Store {
             ],
         )?;
         Ok(())
-    }
-
-    fn artifacts(&self) -> Result<Vec<ArtifactRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT path, kind, target, ts_utc_ns, command_id, reason, size_bytes, objects, pause_ms
-             FROM artifacts ORDER BY ts_utc_ns DESC",
-        )?;
-        let rows = stmt.query_map([], raw_artifact_row)?;
-        let mut artifacts = Vec::new();
-        for row in rows {
-            artifacts.push(row?.try_into()?);
-        }
-        Ok(artifacts)
     }
 
     fn insert_snapshot_types(&mut self, rows: &[SnapshotTypeRow]) -> Result<()> {
@@ -379,34 +438,6 @@ impl Storage for Store {
             ])?;
         }
         Ok(())
-    }
-
-    fn snapshot_types(&self, artifact: &str) -> Result<Vec<SnapshotTypeRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT artifact, type_name, objects, shallow_bytes, retained_bytes
-             FROM snapshot_types WHERE artifact = ? ORDER BY type_name",
-        )?;
-        let rows = stmt.query_map(params![artifact], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (artifact, type_name, objects, shallow_bytes, retained_bytes) = row?;
-            out.push(SnapshotTypeRow {
-                artifact,
-                type_name,
-                objects: objects as u64,
-                shallow_bytes: shallow_bytes as u64,
-                retained_bytes: retained_bytes.map(|bytes| bytes as u64),
-            });
-        }
-        Ok(out)
     }
 }
 

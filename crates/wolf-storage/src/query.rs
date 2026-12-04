@@ -15,7 +15,7 @@ use duckdb::{Connection, params_from_iter};
 use wolf_contract::{Event, Point, SeriesId, TargetId, Timestamp};
 
 use crate::duckdb::{STORAGE_FILE, raw_artifact_row};
-use crate::store::parse_target;
+use crate::store::{ReadStore, parse_target};
 use crate::{ArtifactRow, Result, SnapshotTypeRow, TargetInfo};
 
 /// The catalog alias the store file is attached under.
@@ -241,5 +241,31 @@ impl QueryStore {
             out.push(row?);
         }
         Ok(out)
+    }
+}
+
+impl ReadStore for QueryStore {
+    fn targets(&self) -> Result<Vec<TargetInfo>> {
+        self.targets()
+    }
+
+    fn series(&self) -> Result<Vec<crate::SeriesRow>> {
+        self.series()
+    }
+
+    fn points(&self, series: SeriesId, range: Range<Timestamp>) -> Result<Vec<Point>> {
+        self.points(series, range)
+    }
+
+    fn events(&self, target: &TargetId, range: Range<Timestamp>) -> Result<Vec<Event>> {
+        self.events(target, range)
+    }
+
+    fn artifacts(&self) -> Result<Vec<ArtifactRow>> {
+        self.artifacts()
+    }
+
+    fn snapshot_types(&self, artifact: &str) -> Result<Vec<SnapshotTypeRow>> {
+        self.snapshot_types(artifact)
     }
 }

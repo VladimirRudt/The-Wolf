@@ -6,15 +6,19 @@
 //!   [`StoreOp`] it handles, so the view sees every target's points and events without
 //!   touching the store file.
 //! - [`view`] renders the tapped state with ratatui: line charts, latest values, the GC
-//!   log, and a storage panel whose queries go back through the writer
+//!   log, and an output panel fed by storage queries that go back through the writer
 //!   ([`StoreOp::Query`]) — the writer owns the store file, so it is the only safe
-//!   reader while the host runs.
+//!   reader while the host runs — and by background jobs (snapshots, `.briefcase`
+//!   analysis, allocation sampling).
+//! - [`commands`] is the view's `:` command line: every feature the CLI and the MCP
+//!   server expose (queries, snapshot, allocs, situation, heap analysis).
 //! - [`picker`] is the setup screen shown when `watch` gets no pids: pick targets before
 //!   the host starts.
 //!
 //! The tap is cheap and never grows: a map insert per registered series, two map writes
 //! per point, a capped ring for GC events, fixed-size histories for the charted series.
 
+pub(crate) mod commands;
 pub(crate) mod picker;
 pub(crate) mod view;
 

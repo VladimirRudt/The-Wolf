@@ -102,9 +102,20 @@ pub(crate) struct Captures {
     writer_tx: SyncSender<StoreOp>,
 }
 
+/// What a view-triggered snapshot produced: the panel text and, on success, the
+/// artifact's full path (the view offers it as the default file for the analysis
+/// commands).
+pub(crate) type CaptureResult = (String, Option<PathBuf>);
+
 impl Captures {
-    /// Starts one capture of `target`; the channel yields the result line exactly once.
-    pub(crate) fn start(&self, target: TargetId) -> mpsc::Receiver<String> {
+    /// The directory this session's snapshots land in (the view resolves its file
+    /// arguments against it).
+    pub(crate) fn out_dir(&self) -> &std::path::Path {
+        &self.out_dir
+    }
+
+    /// Starts one capture of `target`; the channel yields the result exactly once.
+    pub(crate) fn start(&self, target: TargetId) -> mpsc::Receiver<CaptureResult> {
         let (tx, rx) = mpsc::channel();
         let pid = target.pid();
         let manager = std::sync::Arc::clone(&self.manager);
@@ -129,17 +140,49 @@ impl Captures {
                 for event in &report.events {
                     let _ = writer_tx.send(StoreOp::Event(event.clone()));
                 }
-                let _ = tx.send(describe(&report, pid, &out_dir));
+                let artifact = match report.result.status {
+                    CommandStatus::Done => report
+                        .artifact
+                        .as_ref()
+                        .map(|artifact| out_dir.join(&artifact.path)),
+                    _ => None,
+                };
+                let _ = tx.send((describe(&report, pid, &out_dir), artifact));
             });
         if let Err(error) = spawned {
-            let _ = fallback.send(format!("could not start the capture thread: {error}"));
+            let _ = fallback.send((format!("could not start the capture thread: {error}"), None));
+        }
+        rx
+    }
+
+    /// Starts one allocation-sampling run of `pid` for `seconds` (P3-2); the channel
+    /// yields the formatted report ([`crate::format_capture`]) exactly once. The
+    /// sampling session is separate from the telemetry session, which is unaffected.
+    pub(crate) fn start_allocs(&self, pid: u32, seconds: u64) -> mpsc::Receiver<CaptureResult> {
+        let (tx, rx) = mpsc::channel();
+        let handle = self.handle.clone();
+        let fallback = tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("wolf-allocs-tui-{pid}"))
+            .spawn(move || {
+                let text = match crate::capture_allocs(pid, Duration::from_secs(seconds), &handle) {
+                    Ok(capture) => crate::format_capture(&capture, 15).join("\n"),
+                    Err(error) => format!("allocs {pid}: {error}"),
+                };
+                let _ = tx.send((text, None));
+            });
+        if let Err(error) = spawned {
+            let _ = fallback.send((
+                format!("could not start the sampling thread: {error}"),
+                None,
+            ));
         }
         rx
     }
 }
 
 /// The result line for the panel, with the artifact path and the type-loss warning.
-fn describe(report: &crate::SnapshotReport, pid: u32, out_dir: &PathBuf) -> String {
+fn describe(report: &crate::SnapshotReport, pid: u32, out_dir: &std::path::Path) -> String {
     match report.result.status {
         CommandStatus::Done => {
             let artifact = report.artifact.as_ref().expect("done carries the row");
@@ -585,12 +628,7 @@ mod tests {
 
     #[test]
     fn describe_done_shows_counts_path_and_the_type_warning() {
-        let report = report(
-            CommandStatus::Done,
-            None,
-            snapshot_events(1_000, 950),
-            true,
-        );
+        let report = report(CommandStatus::Done, None, snapshot_events(1_000, 950), true);
         let line = describe(&report, 42, &std::path::PathBuf::from("/tmp"));
         assert!(line.contains("1000 objects"));
         assert!(line.contains("h_42_x.briefcase"));

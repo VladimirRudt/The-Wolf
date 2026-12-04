@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use wolf_contract::{Event, Point, SeriesDescriptor, SeriesId, TargetId, Timestamp, Unit};
-use wolf_storage::{ArtifactRow, QueryStore, STORAGE_FILE, SnapshotTypeRow, Storage, Store};
+use wolf_storage::{
+    ArtifactRow, QueryStore, ReadStore, STORAGE_FILE, SnapshotTypeRow, Storage, Store,
+};
 
 const BASE_NS: i64 = 1_760_843_645_000_000_000;
 

@@ -283,8 +283,11 @@ fn situation(mut args: Args) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match wolf_host::gather_situation(&store, &target, std::time::Duration::from_secs(minutes * 60))
-    {
+    match wolf_host::gather_situation(
+        &store,
+        &target,
+        std::time::Duration::from_secs(minutes * 60),
+    ) {
         Ok(input) => {
             for line in wolf_analysis::situation(&input) {
                 println!("{line}");
@@ -357,14 +360,14 @@ fn allocs(mut args: Args) -> ExitCode {
         .expect("wolf-runtime");
 
     eprintln!("mrwolf: sampling allocations of {pid} for {seconds} s (plus the rundown)…");
-    let capture = match wolf_host::capture_allocs(pid, std::time::Duration::from_secs(seconds), &handle)
-    {
-        Ok(capture) => capture,
-        Err(error) => {
-            eprintln!("mrwolf: allocs {pid}: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let capture =
+        match wolf_host::capture_allocs(pid, std::time::Duration::from_secs(seconds), &handle) {
+            Ok(capture) => capture,
+            Err(error) => {
+                eprintln!("mrwolf: allocs {pid}: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     if folded {
         for row in &capture.rows {
@@ -377,69 +380,10 @@ fn allocs(mut args: Args) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    println!(
-        "sampled {} ticks, {:.1} MB total, {} methods ({} rundown events){}",
-        capture.ticks,
-        capture.rows.iter().map(|r| r.row.bytes).sum::<u64>() as f64 / 1e6,
-        capture.methods,
-        capture.rundown_events,
-        if capture.unreadable > 0 {
-            format!(", {} unreadable events", capture.unreadable)
-        } else {
-            String::new()
-        },
-    );
-
-    let per_second = capture.ring.per_second();
-    if !per_second.is_empty() {
-        println!("\nSAMPLED RATE (per second, gen0 / LOH)");
-        for (second, small, large) in &per_second {
-            println!(
-                "  +{second:>3}s  {:>8.1} / {:>8.1} MB",
-                *small as f64 / 1e6,
-                *large as f64 / 1e6,
-            );
-        }
-    }
-
-    // Top types: aggregate the (type, stack) rows per type.
-    let mut by_type: std::collections::HashMap<&str, (u64, u64)> = std::collections::HashMap::new();
-    for row in &capture.rows {
-        let entry = by_type.entry(row.type_name.as_str()).or_default();
-        entry.0 += row.row.bytes;
-        entry.1 += row.row.samples;
-    }
-    let mut by_type: Vec<_> = by_type.into_iter().collect();
-    by_type.sort_by_key(|(_, (bytes, _))| std::cmp::Reverse(*bytes));
-    println!("\nTOP ALLOCATING TYPES");
-    println!("{:>12} {:>10}  TYPE", "BYTES", "SAMPLES");
-    for (name, (bytes, samples)) in by_type.iter().take(top) {
-        println!("{:>12} {:>10}  {}", human_bytes(*bytes), samples, name);
-    }
-
-    println!("\nTOP STACKS");
-    for row in capture.rows.iter().take(top) {
-        println!("{:>12}  {}", human_bytes(row.row.bytes), row.type_name);
-        if row.frames.is_empty() {
-            println!("    (no stack)");
-        }
-        for frame in &row.frames {
-            println!("    {frame}");
-        }
+    for line in wolf_host::format_capture(&capture, top) {
+        println!("{line}");
     }
     ExitCode::SUCCESS
-}
-
-fn human_bytes(bytes: u64) -> String {
-    const MIB: u64 = 1 << 20;
-    const KIB: u64 = 1 << 10;
-    if bytes >= MIB {
-        format!("{:.1} MB", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.1} KB", bytes as f64 / KIB as f64)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 fn usage() -> ExitCode {
@@ -455,9 +399,10 @@ fn usage() -> ExitCode {
          \x20       mrwolf situation [--db <dir>] [--minutes N] <target>\n\
          \x20       mrwolf allocs [--seconds N] [--top N] [--folded] <pid>\n\
          \n\
-         watch         collect and show a live terminal view (charts, GC log, storage\n\
-         \x20             queries, `s` for a heap snapshot of the focused target);\n\
-         \x20             without pids, pick targets interactively\n\
+         watch         collect and show a live terminal view (charts, GC log, and a `:`\n\
+         \x20             command line with every CLI/MCP feature: situation, snapshots,\n\
+         \x20             allocs, series/markers, briefcase analysis); without pids, pick\n\
+         \x20             targets interactively\n\
          snapshot      take one heap snapshot and build its .briefcase (default dir:\n\
          \x20             temp); with --db, also record events and the artifact index\n\
          analyze       compute dominators, retained sizes and path-to-root parents;\n\

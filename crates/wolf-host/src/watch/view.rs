@@ -1,12 +1,17 @@
 //! The live view: ratatui charts and panels over the tapped [`Watch`] state, key handling,
-//! and the storage panel whose queries go through the writer ([`StoreOp::Query`]).
+//! and the output panel. The panel's data comes from three sources: storage queries that
+//! go through the writer ([`StoreOp::Query`]) — the writer owns the store file, so it is
+//! the only safe reader while the host runs; background jobs (heap snapshots, `.briefcase`
+//! analysis, allocation sampling) that run on their own threads and report over a channel;
+//! and the tapped state itself (`metrics`, `help`).
 //!
-//! Keys: `Tab` cycles the focused target, `s` captures a heap snapshot of it,
-//! `t`/`e`/`p` run storage queries (targets, events, points), `↑`/`↓` scroll the panel,
-//! `q`/`Esc` stop. Rendering is a full redraw of a fixed layout; ratatui diffs it onto
-//! the terminal.
+//! Keys: `Tab` cycles the focused target, `s` captures a heap snapshot of it, `:` opens
+//! the command line (every CLI/MCP feature — see [`super::commands`]), `t`/`e`/`p` are
+//! shortcut queries (targets, events, points), `↑`/`↓` scroll the panel, `q`/`Esc` stop.
+//! Rendering is a full redraw of a fixed layout; ratatui diffs it onto the terminal.
 
 use std::io::{self, Stdout};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -22,18 +27,30 @@ use ratatui::widgets::{Axis, Block, Chart, Dataset, GraphType, List, ListItem, P
 use ratatui::{Frame, Terminal};
 use wolf_contract::{SeriesDescriptor, TargetId, Timestamp, Unit};
 
+use super::commands::{self, Command};
 use super::{
     ALLOC_RATE, COMMITTED, FRAGMENTATION, GENERATIONS, HEAP_SIZE, HEAP_TOTAL, HISTORY, PRIVATE,
     RSS, THREADS, TIME_IN_GC, TargetState, Watch, bytes, clock, uptime,
 };
-use crate::host::Captures;
+use crate::host::{CaptureResult, Captures};
 use crate::writer::{Query, QueryOp, QueryOutcome, QueryReply, StoreOp};
 
 const MIB: f64 = 1024.0 * 1024.0;
-/// How far back the storage panel's point/event queries reach.
+/// Default look-back of the panel's point/event queries (`e`/`p` keys).
 const QUERY_RANGE_NS: i64 = 3_600_000_000_000;
 /// Panel line length cap.
 const LINE_CAP: usize = 100;
+
+/// Kinds worth a timeline marker, in storage order (same list as the MCP `list_markers`).
+const MARKER_KINDS: &[&str] = &[
+    "target.attached",
+    "target.detached",
+    "session.started",
+    "session.lost",
+    "dotnet.snapshot.started",
+    "dotnet.snapshot.finished",
+    "dotnet.snapshot.failed",
+];
 
 /// Raw mode + alternate screen while a watch screen (view or picker) runs; drop restores.
 #[derive(Debug)]
@@ -89,39 +106,54 @@ impl View {
     }
 
     pub(crate) fn draw(&mut self, watch: &Watch, view: &mut ViewState) {
-        drain_snapshot(&mut view.snapshot, &mut view.panel);
+        drain_job(view);
         drain_panel(&mut view.panel);
         let _ = self.terminal.draw(|frame| draw_frame(frame, watch, view));
     }
 }
 
-/// One in-flight heap snapshot triggered from the view.
+/// One in-flight background job: a heap snapshot, an allocation sampling run, or a
+/// `.briefcase` analysis command. The channel yields the panel text (and, for
+/// snapshots, the artifact path) exactly once.
 #[derive(Debug)]
-struct SnapshotUi {
-    target: TargetId,
-    rx: Receiver<String>,
+struct Job {
+    title: String,
+    rx: Receiver<CaptureResult>,
 }
 
-/// Collects the capture thread's result; renders it into the panel's lines when it is in.
-fn drain_snapshot(snapshot: &mut Option<SnapshotUi>, panel: &mut Panel) {
-    let Some(ui) = snapshot else { return };
-    if let Ok(text) = ui.rx.try_recv() {
-        panel.title = format!("snapshot of {}", ui.target);
-        panel.lines = text.lines().map(str::to_owned).collect();
-        *snapshot = None;
+/// Collects the job's result; renders it into the panel's lines when it is in. A
+/// snapshot's artifact joins the session snapshots (the default file arguments).
+fn drain_job(view: &mut ViewState) {
+    let Some(job) = &view.job else { return };
+    let Ok((text, artifact)) = job.rx.try_recv() else {
+        return;
+    };
+    if let Some(path) = artifact {
+        view.session_snapshots.push(path);
     }
+    view.scroll = 0;
+    view.panel = Panel::idle();
+    view.panel.title = job.title.clone();
+    view.panel.lines = text.lines().map(str::to_owned).collect();
+    view.job = None;
 }
 
-/// Everything the view needs that is not tapped telemetry: focus, scroll, storage panel.
+/// Everything the view needs that is not tapped telemetry: focus, scroll, the output
+/// panel, the `:` command line, and the session's own snapshots.
 #[derive(Debug)]
 pub(crate) struct ViewState {
     /// Index into `Watch`'s target list; `Tab` cycles it.
     focus: usize,
-    /// Storage panel scroll offset in lines.
+    /// Output panel scroll offset in lines.
     scroll: u16,
     panel: Panel,
-    /// A snapshot triggered by `s`, until its result lands in the panel.
-    snapshot: Option<SnapshotUi>,
+    /// The running background job, until its result lands in the panel.
+    job: Option<Job>,
+    /// The `:` command line being edited.
+    input: Option<String>,
+    /// Snapshots taken this session, oldest first; the default files of the analysis
+    /// commands (`open`, `diff`, …).
+    session_snapshots: Vec<PathBuf>,
 }
 
 impl Default for ViewState {
@@ -130,7 +162,9 @@ impl Default for ViewState {
             focus: 0,
             scroll: 0,
             panel: Panel::idle(),
-            snapshot: None,
+            job: None,
+            input: None,
+            session_snapshots: Vec::new(),
         }
     }
 }
@@ -151,6 +185,10 @@ impl ViewState {
             if key.kind != KeyEventKind::Press {
                 continue;
             }
+            if self.input.is_some() {
+                self.handle_command_key(key.code, watch, store_input, captures);
+                continue;
+            }
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => shutdown.store(true, Ordering::Relaxed),
                 KeyCode::Tab => {
@@ -163,6 +201,7 @@ impl ViewState {
                 KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
                 KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(10),
                 KeyCode::PageDown => self.scroll = self.scroll.saturating_add(10),
+                KeyCode::Char(':') => self.input = Some(String::new()),
                 KeyCode::Char('s') => {
                     if let Some(captures) = captures {
                         self.start_snapshot(watch, captures);
@@ -205,35 +244,375 @@ impl ViewState {
         }
     }
 
+    /// One key while the `:` command line is open: edit, run on Enter, cancel on Esc.
+    fn handle_command_key(
+        &mut self,
+        code: KeyCode,
+        watch: &Watch,
+        store_input: &SyncSender<StoreOp>,
+        captures: Option<&Captures>,
+    ) {
+        let input = self.input.as_mut().expect("command line is open");
+        match code {
+            KeyCode::Esc => self.input = None,
+            KeyCode::Enter => {
+                let line = std::mem::take(input);
+                self.input = None;
+                self.execute(&line, watch, store_input, captures);
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) => input.push(c),
+            _ => {}
+        }
+    }
+
+    /// Runs one `:` command line.
+    fn execute(
+        &mut self,
+        line: &str,
+        watch: &Watch,
+        store_input: &SyncSender<StoreOp>,
+        captures: Option<&Captures>,
+    ) {
+        let command = match commands::parse(line) {
+            Ok(command) => command,
+            Err(error) => return self.show("command", vec![error]),
+        };
+        let minutes_range = |minutes: u64| {
+            let end = Timestamp::now();
+            Timestamp::from_nanos(
+                end.as_nanos()
+                    .saturating_sub(minutes as i64 * 60 * 1_000_000_000),
+            )..end
+        };
+        match command {
+            Command::Help => self.show("help", commands::help_lines()),
+            Command::Metrics => self.show_metrics(watch),
+            Command::Targets => {
+                self.start_query(QueryOp::Targets, "targets".to_owned(), store_input)
+            }
+            Command::Events { minutes } => {
+                let Some(target) = self.focused_target(watch) else {
+                    return self.no_target();
+                };
+                let op = QueryOp::Events {
+                    target: target.clone(),
+                    range: minutes_range(minutes),
+                };
+                self.start_query(
+                    op,
+                    format!("events of {target} ({minutes} min)"),
+                    store_input,
+                );
+            }
+            Command::Markers { minutes } => {
+                let Some(target) = self.focused_target(watch) else {
+                    return self.no_target();
+                };
+                let op = QueryOp::Events {
+                    target: target.clone(),
+                    range: minutes_range(minutes),
+                };
+                self.start_query(
+                    op,
+                    format!("markers of {target} ({minutes} min)"),
+                    store_input,
+                );
+                self.panel.markers_only = true;
+            }
+            Command::Series {
+                metric,
+                generation,
+                minutes,
+            } => {
+                let Some(target) = self.focused_target(watch) else {
+                    return self.no_target();
+                };
+                let series = {
+                    let state = watch.lock();
+                    state
+                        .current
+                        .get(&target)
+                        .and_then(|t| t.series_id(&metric, generation.as_deref()))
+                };
+                let Some(series) = series else {
+                    return self.show(
+                        "series",
+                        vec![format!(
+                            "no tapped series {metric:?}{} for {target} — try `metrics`",
+                            generation.map_or(String::new(), |g| format!(" ({g})"))
+                        )],
+                    );
+                };
+                let op = QueryOp::Points {
+                    series,
+                    range: minutes_range(minutes),
+                };
+                self.start_query(
+                    op,
+                    format!("series {metric} of {target} ({minutes} min)"),
+                    store_input,
+                );
+            }
+            Command::Situation { minutes } => {
+                let Some(target) = self.focused_target(watch) else {
+                    return self.no_target();
+                };
+                let op = QueryOp::Situation {
+                    target: target.clone(),
+                    window_secs: minutes * 60,
+                };
+                self.start_query(
+                    op,
+                    format!("situation of {target} ({minutes} min)"),
+                    store_input,
+                );
+            }
+            Command::Snapshots => {
+                self.start_query(QueryOp::Artifacts, "snapshots".to_owned(), store_input)
+            }
+            Command::Snapshot => match captures {
+                Some(captures) => self.start_snapshot(watch, captures),
+                None => self.show("snapshot", vec!["snapshots are not available".to_owned()]),
+            },
+            Command::Allocs { seconds } => {
+                let (Some(captures), Some(target)) = (captures, self.focused_target(watch)) else {
+                    return self.no_target();
+                };
+                let pid = target.pid();
+                let title = format!("allocs of {target} ({seconds} s)");
+                self.start_job(
+                    title,
+                    captures.start_allocs(pid, seconds),
+                    vec![
+                        format!(
+                            "sampling allocations of {target} for {seconds} s (plus the rundown)…"
+                        ),
+                        "the report lands here; the telemetry session is unaffected".to_owned(),
+                    ],
+                );
+            }
+            Command::Open { file } => self.file_job(captures, "open", file, move |file| {
+                commands::open_lines(&file, 15)
+            }),
+            Command::Types {
+                file,
+                retained,
+                top,
+            } => self.file_job(captures, "types", file, move |file| {
+                commands::types_lines(&file, retained, top)
+            }),
+            Command::Dominators { file, top } => {
+                self.file_job(captures, "dominators", file, move |file| {
+                    commands::dominators_lines(&file, top)
+                })
+            }
+            Command::Analyze { file } => self.file_job(captures, "analyze", file, move |file| {
+                commands::analyze_lines(&file)
+            }),
+            Command::Path { file, type_name } => {
+                self.file_job(captures, "path", file, move |file| {
+                    commands::path_lines(&file, &type_name)
+                })
+            }
+            Command::Diff { a, b, top } => self.diff_job(captures, a, b, top),
+        }
+    }
+
+    /// Renders lines into the panel immediately (help, errors, tapped-state answers).
+    fn show(&mut self, title: &str, lines: Vec<String>) {
+        self.scroll = 0;
+        self.panel = Panel::idle();
+        self.panel.title = title.to_owned();
+        self.panel.lines = lines;
+    }
+
+    fn no_target(&mut self) {
+        self.show(
+            "command",
+            vec!["no target yet — wait for an attach, then Tab to it".to_owned()],
+        );
+    }
+
+    /// `metrics`: the focused target's tapped series and their latest values.
+    fn show_metrics(&mut self, watch: &Watch) {
+        let Some(target) = self.focused_target(watch) else {
+            return self.no_target();
+        };
+        let state = watch.lock();
+        let Some(current) = state.current.get(&target) else {
+            return self.no_target();
+        };
+        let mut rows: Vec<(&str, &super::SeriesMeta, Option<f64>)> = current
+            .series
+            .iter()
+            .map(|(id, meta)| {
+                let latest = current.latest.get(id).copied();
+                (meta.0.as_str(), meta, latest)
+            })
+            .collect();
+        rows.sort_by_key(|(metric, ..)| *metric);
+        let mut lines = vec![format!("tapped series of {target}")];
+        for (metric, (_, labels), latest) in rows {
+            let generation = labels
+                .get("generation")
+                .map_or(String::new(), |g| format!(" [{g}]"));
+            let value = latest.map_or("—".to_owned(), |v| format!("{v:.0}"));
+            lines.push(cap(&format!("{metric}{generation}  {value}")));
+        }
+        drop(state);
+        self.show("metrics", lines);
+    }
+
     fn focused_target(&self, watch: &Watch) -> Option<TargetId> {
         watch.lock().targets.get(self.focus).cloned()
     }
 
     /// Starts one heap snapshot of the focused target; the result lands in the panel.
     fn start_snapshot(&mut self, watch: &Watch, captures: &Captures) {
-        if self.snapshot.is_some() {
-            self.scroll = 0;
-            self.panel.title = "snapshot".to_owned();
-            self.panel.lines = vec![
-                "a snapshot is already running; wait for its result".to_owned(),
-            ];
-            return;
-        }
         let Some(target) = self.focused_target(watch) else {
-            return;
+            return self.no_target();
         };
         let rx = captures.start(target.clone());
-        self.snapshot = Some(SnapshotUi {
-            target: target.clone(),
+        self.start_job(
+            format!("snapshot of {target}"),
             rx,
-        });
+            vec![
+                "capturing a heap snapshot (induces a full GC on the target)…".to_owned(),
+                "the result lands here; lifecycle events land in the store".to_owned(),
+            ],
+        );
+    }
+
+    /// Registers one background job; its result lands in the panel. One at a time.
+    fn start_job(&mut self, title: String, rx: Receiver<CaptureResult>, pending: Vec<String>) {
+        if self.job.is_some() {
+            return self.show(
+                "busy",
+                vec!["a job is already running; wait for its result".to_owned()],
+            );
+        }
         self.scroll = 0;
         self.panel = Panel::idle();
-        self.panel.title = format!("snapshot of {target}");
-        self.panel.lines = vec![
-            "capturing a heap snapshot (induces a full GC on the target)…".to_owned(),
-            "the result lands here; lifecycle events land in the store".to_owned(),
-        ];
+        self.panel.title = title.clone();
+        self.panel.lines = pending;
+        self.job = Some(Job { title, rx });
+    }
+
+    /// The artifact directory the session's snapshots land in.
+    fn artifact_dir(&self, captures: Option<&Captures>) -> PathBuf {
+        captures
+            .map(|captures| captures.out_dir().to_path_buf())
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// Resolves an optional file argument against the session snapshots and the
+    /// artifact directory.
+    fn resolve(
+        &self,
+        file: Option<String>,
+        captures: Option<&Captures>,
+    ) -> Result<PathBuf, String> {
+        match file {
+            Some(arg) => commands::resolve_file(&arg, &self.artifact_dir(captures)),
+            None => self
+                .session_snapshots
+                .last()
+                .cloned()
+                .ok_or_else(|| "no file given and no snapshot taken this session".to_owned()),
+        }
+    }
+
+    /// Runs one `.briefcase` analysis command on a worker thread.
+    fn file_job(
+        &mut self,
+        captures: Option<&Captures>,
+        name: &str,
+        file: Option<String>,
+        run: impl FnOnce(PathBuf) -> Result<Vec<String>, String> + Send + 'static,
+    ) {
+        let file = match self.resolve(file, captures) {
+            Ok(file) => file,
+            Err(error) => return self.show(name, vec![error]),
+        };
+        let title = format!("{name} {}", file.display());
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(format!("wolf-analysis-tui-{name}"))
+            .spawn(move || {
+                let text = match run(file) {
+                    Ok(lines) => lines.join("\n"),
+                    Err(error) => error,
+                };
+                let _ = tx.send((text, None));
+            });
+        match spawned {
+            Ok(_) => self.start_job(title, rx, vec!["analyzing…".to_owned()]),
+            Err(error) => self.show(name, vec![format!("could not start the job: {error}")]),
+        }
+    }
+
+    /// `diff`: the two files default to the session's two most recent snapshots.
+    fn diff_job(
+        &mut self,
+        captures: Option<&Captures>,
+        a: Option<String>,
+        b: Option<String>,
+        top: usize,
+    ) {
+        let dir = self.artifact_dir(captures);
+        let recent = &self.session_snapshots;
+        let resolve = |file: Option<String>, fallback: Option<&PathBuf>| match file {
+            Some(arg) => commands::resolve_file(&arg, &dir),
+            None => fallback
+                .cloned()
+                .ok_or_else(|| "no files given and fewer than two session snapshots".to_owned()),
+        };
+        let (file_a, file_b) = match (a, b) {
+            (None, None) => match (recent.len().checked_sub(2), recent.last()) {
+                (Some(prev), Some(last)) => (
+                    resolve(None, Some(&recent[prev])),
+                    resolve(None, Some(last)),
+                ),
+                _ => (
+                    Err("no files given and fewer than two session snapshots".to_owned()),
+                    Err(String::new()),
+                ),
+            },
+            (a, b) => (resolve(a, None), resolve(b, recent.last())),
+        };
+        let mut errors = Vec::new();
+        if let Err(error) = &file_a {
+            errors.push(format!("first file: {error}"));
+        }
+        if let Err(error) = &file_b {
+            if !error.is_empty() {
+                errors.push(format!("second file: {error}"));
+            }
+        }
+        if !errors.is_empty() {
+            return self.show("diff", errors);
+        }
+        let (Ok(file_a), Ok(file_b)) = (file_a, file_b) else {
+            unreachable!("errors returned above");
+        };
+        let title = format!("diff {} → {}", file_a.display(), file_b.display());
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("wolf-analysis-tui-diff".to_owned())
+            .spawn(move || {
+                let text = match commands::diff_lines(&file_a, &file_b, top) {
+                    Ok(lines) => lines.join("\n"),
+                    Err(error) => error,
+                };
+                let _ = tx.send((text, None));
+            });
+        match spawned {
+            Ok(_) => self.start_job(title, rx, vec!["analyzing…".to_owned()]),
+            Err(error) => self.show("diff", vec![format!("could not start the job: {error}")]),
+        }
     }
 
     /// Posts one query to the writer; the panel collects the reply.
@@ -254,6 +633,7 @@ impl ViewState {
             errors: Vec::new(),
             rx: (sent > 0).then_some(rx),
             lines: vec!["querying…".to_owned()],
+            markers_only: false,
         };
     }
 }
@@ -269,6 +649,8 @@ struct Panel {
     results: Vec<QueryReply>,
     errors: Vec<String>,
     rx: Option<Receiver<QueryOutcome>>,
+    /// Keep only lifecycle markers from the events (`markers` command).
+    markers_only: bool,
     /// Rendered result lines.
     lines: Vec<String>,
 }
@@ -276,19 +658,20 @@ struct Panel {
 impl Panel {
     fn idle() -> Self {
         Self {
-            title: "storage".to_owned(),
+            title: "commands".to_owned(),
             op: QueryOp::Targets,
             expected: 0,
             received: 0,
             results: Vec::new(),
             errors: Vec::new(),
             rx: None,
+            markers_only: false,
             lines: vec![
-                "run a query against the live store:".to_owned(),
-                "  s — heap snapshot of the focused target".to_owned(),
-                "  t — list targets".to_owned(),
-                "  e — events of the focused target (last hour)".to_owned(),
-                "  p — dotnet.heap.total points of the focused target (last hour)".to_owned(),
+                "`:` opens the command line — every feature of the CLI and MCP:".to_owned(),
+                "  help · targets · events · markers · series · situation · snapshots".to_owned(),
+                "  snapshot · allocs · open · types · dominators · diff · path · analyze"
+                    .to_owned(),
+                "shortcuts: s snapshot · t targets · e events · p points".to_owned(),
                 "queries run on the writer thread; they see flushed batches only".to_owned(),
             ],
         }
@@ -316,7 +699,7 @@ fn drain_panel(panel: &mut Panel) {
         return;
     }
     panel.rx = None;
-    let mut lines = finalize(&panel.op, &panel.results);
+    let mut lines = finalize(&panel.op, &panel.results, panel.markers_only);
     for error in &panel.errors {
         lines.push(cap(&format!("storage error: {error}")));
     }
@@ -328,7 +711,7 @@ fn drain_panel(panel: &mut Panel) {
 
 /// Merges the query's replies into display lines (one reply today; the merge keeps the
 /// panel agnostic of how many readers answered).
-fn finalize(op: &QueryOp, results: &[QueryReply]) -> Vec<String> {
+fn finalize(op: &QueryOp, results: &[QueryReply], markers_only: bool) -> Vec<String> {
     match op {
         QueryOp::Targets => {
             let mut seen = std::collections::BTreeMap::new();
@@ -355,6 +738,7 @@ fn finalize(op: &QueryOp, results: &[QueryReply]) -> Vec<String> {
                     _ => None,
                 })
                 .flatten()
+                .filter(|event| !markers_only || MARKER_KINDS.contains(&event.kind.as_str()))
                 .collect();
             events.sort_by_key(|event| event.ts);
             let mut lines = vec![format!("{} event(s) in range", events.len())];
@@ -405,6 +789,39 @@ fn finalize(op: &QueryOp, results: &[QueryReply]) -> Vec<String> {
                     clock(point.ts),
                     bytes(point.value)
                 )));
+            }
+            lines
+        }
+        QueryOp::Artifacts => {
+            let mut artifacts: Vec<_> = results
+                .iter()
+                .filter_map(|reply| match reply {
+                    QueryReply::Artifacts(artifacts) => Some(artifacts.iter()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            artifacts.sort_by_key(|artifact| std::cmp::Reverse(artifact.ts));
+            artifacts.dedup_by_key(|artifact| artifact.path.clone());
+            let mut lines = vec![format!("{} artifact(s)", artifacts.len())];
+            for artifact in artifacts {
+                lines.push(cap(&format!(
+                    "{}  {}  {} objects  {}  {}",
+                    clock(artifact.ts),
+                    artifact.path,
+                    artifact.objects,
+                    bytes(artifact.size_bytes as f64),
+                    artifact.target,
+                )));
+            }
+            lines
+        }
+        QueryOp::Situation { .. } => {
+            let mut lines = Vec::new();
+            for reply in results {
+                if let QueryReply::Lines(rendered) = reply {
+                    lines.extend(rendered.iter().cloned());
+                }
             }
             lines
         }
@@ -514,20 +931,25 @@ fn draw_frame(frame: &mut Frame, watch: &Watch, view: &mut ViewState) {
     frame.render_widget(
         Paragraph::new(panel_lines)
             .block(Block::bordered().title(Span::styled(
-                format!(" storage — {} ", view.panel.title),
+                format!(" output — {} ", view.panel.title),
                 label,
             )))
             .scroll((view.scroll, 0)),
         bottom[1],
     );
 
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            "Tab target · s snapshot · t targets · e events · p points · ↑/↓ scroll · q quit",
+    let footer = match &view.input {
+        Some(input) => Line::from(vec![
+            Span::styled(":", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(input.clone()),
+            Span::styled("▏", label),
+        ]),
+        None => Line::from(Span::styled(
+            "Tab target · : command · s snapshot · t targets · e events · p points · ↑/↓ scroll · q quit",
             label,
         )),
-        chunks[4],
-    );
+    };
+    frame.render_widget(Paragraph::new(footer), chunks[4]);
 }
 
 /// One chart series: legend name, color, metric, optional generation label.
@@ -714,7 +1136,7 @@ mod tests {
         assert!(text.contains("GC heap (MiB)"));
         assert!(text.contains("process memory (MiB)"));
         assert!(text.contains("recent GCs (UTC)"));
-        assert!(text.contains("storage"));
+        assert!(text.contains("output"));
     }
 
     #[test]
@@ -727,7 +1149,7 @@ mod tests {
             QueryReply::Targets(vec![info("pid:1.1@h", 10), info("pid:2.2@h", 20)]),
             QueryReply::Targets(vec![info("pid:2.2@h", 20), info("pid:3.3@h", 30)]),
         ];
-        let lines = finalize(&QueryOp::Targets, &results);
+        let lines = finalize(&QueryOp::Targets, &results, false);
         assert_eq!(lines[0], "3 target(s)");
         assert!(lines.iter().any(|l| l.starts_with("pid:3.3@h")));
     }
@@ -751,7 +1173,7 @@ mod tests {
             target: target(),
             range: Timestamp::from_nanos(0)..Timestamp::from_nanos(100_000_000_000),
         };
-        let lines = finalize(&op, &results);
+        let lines = finalize(&op, &results, false);
         assert_eq!(lines[0], "3 event(s) in range");
         assert_eq!(lines.len(), 4);
         assert!(lines[1].contains("dotnet.gc"));
@@ -774,7 +1196,7 @@ mod tests {
             series: wolf_contract::SeriesId(1),
             range: Timestamp::from_nanos(0)..Timestamp::from_nanos(100),
         };
-        let lines = finalize(&op, &results);
+        let lines = finalize(&op, &results, false);
         assert_eq!(lines[0], "3 point(s) in range");
         assert!(lines[1].contains("min 2.0 MiB"));
         assert!(lines[1].contains("max 4.0 MiB"));
@@ -786,25 +1208,39 @@ mod tests {
             series: wolf_contract::SeriesId(1),
             range: Timestamp::from_nanos(0)..Timestamp::from_nanos(100),
         };
-        assert!(finalize(&op, &[]).is_empty());
+        assert!(finalize(&op, &[], false).is_empty());
     }
 
     #[test]
-    fn drain_snapshot_moves_the_result_into_the_panel() {
+    fn drain_job_moves_the_result_into_the_panel() {
         let (tx, rx) = mpsc::channel();
-        let mut snapshot = Some(SnapshotUi {
-            target: target(),
-            rx,
-        });
-        let mut panel = Panel::idle();
+        let mut view = ViewState {
+            job: Some(Job {
+                title: "snapshot of pid:42.1@h".to_owned(),
+                rx,
+            }),
+            ..ViewState::default()
+        };
         // Nothing yet: the capture is still running.
-        drain_snapshot(&mut snapshot, &mut panel);
-        assert!(snapshot.is_some());
+        drain_job(&mut view);
+        assert!(view.job.is_some());
 
-        tx.send("snapshot of 42: 10 objects".to_owned()).expect("send");
-        drain_snapshot(&mut snapshot, &mut panel);
-        assert!(snapshot.is_none());
-        assert_eq!(panel.lines, vec!["snapshot of 42: 10 objects".to_owned()]);
-        assert!(panel.title.contains("snapshot"));
+        tx.send((
+            "snapshot of 42: 10 objects".to_owned(),
+            Some(PathBuf::from("/tmp/h_42_x.briefcase")),
+        ))
+        .expect("send");
+        drain_job(&mut view);
+        assert!(view.job.is_none());
+        assert_eq!(
+            view.panel.lines,
+            vec!["snapshot of 42: 10 objects".to_owned()]
+        );
+        assert!(view.panel.title.contains("snapshot"));
+        // The artifact became the default file of the analysis commands.
+        assert_eq!(
+            view.session_snapshots,
+            vec![PathBuf::from("/tmp/h_42_x.briefcase")]
+        );
     }
 }

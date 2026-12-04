@@ -1,7 +1,9 @@
 //! Gathering the facts for a situation report (P3-1): reads the store's series, events
 //! and artifact index for one target and fills the [`SituationInput`] that
-//! `wolf_analysis::situation` formats. Shared by the CLI (`mrwolf situation`) and the
-//! MCP `situation` tool; the report builder itself lives in `wolf-analysis`.
+//! `wolf_analysis::situation` formats. Shared by the CLI (`mrwolf situation`), the MCP
+//! `situation` tool and the watch view's `situation` command (answered by the writer
+//! through [`ReadStore`], the only safe read path while the host runs); the report
+//! builder itself lives in `wolf-analysis`.
 
 use std::time::Duration;
 
@@ -9,12 +11,12 @@ use wolf_analysis::{
     ActivityFact, GcFact, HeapFact, ProcessFact, SituationInput, SnapshotFact, TypeFact,
 };
 use wolf_contract::{TargetId, Timestamp};
-use wolf_storage::{QueryStore, SeriesRow};
+use wolf_storage::{ReadStore, SeriesRow};
 
 /// Fills a [`SituationInput`] for `target` from the store, looking `window` back.
 /// Missing facts stay `None` — the report renders them as dashes.
 pub fn gather_situation(
-    store: &QueryStore,
+    store: &impl ReadStore,
     target: &TargetId,
     window: Duration,
 ) -> Result<SituationInput, String> {
@@ -50,7 +52,9 @@ pub fn gather_situation(
         }
     }
 
-    let events = store.events(target, range.clone()).map_err(|e| e.to_string())?;
+    let events = store
+        .events(target, range.clone())
+        .map_err(|e| e.to_string())?;
     let recent_gcs = events
         .iter()
         .rev()
@@ -107,7 +111,9 @@ pub fn gather_situation(
         .iter()
         .filter(|row| row.target == *target && row.metric == "dotnet.heap.total")
     {
-        let points = store.points(row.id, range.clone()).map_err(|e| e.to_string())?;
+        let points = store
+            .points(row.id, range.clone())
+            .map_err(|e| e.to_string())?;
         if let (Some(first), Some(last)) = (points.first(), points.last()) {
             let delta = last.value - first.value;
             if delta.abs() > 1e6 {

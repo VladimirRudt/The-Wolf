@@ -24,6 +24,12 @@ cargo run -p wolf-host -- watch 4812              # same, with the live terminal
 cargo run -p wolf-host -- watch                   # pick targets interactively
 ```
 
+The `watch` view is the whole toolbox in a terminal: live charts, a GC log, and a `:`
+command line (`:` then `help`) exposing every CLI/MCP feature — `situation`, `snapshot`,
+`allocs`, `series`, `markers`, and the snapshot-file analyses (`open`, `types`,
+`dominators`, `diff`, `path`, `analyze`). File arguments default to the snapshots taken
+in the session.
+
 Telemetry lands in `wolf.db/storage.duckdb` — one file with `targets`, `series`,
 `points` and `events` for every session. See [INSTALL.md](INSTALL.md) for
 prerequisites.

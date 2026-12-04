@@ -83,14 +83,35 @@ impl Default for Config {
     }
 }
 
-/// Durable store for points, events and target metadata. All methods are synchronous
-/// (D13); the host's writer thread is the single writer of the store file.
-pub trait Storage: Send {
-    /// Registers a target, ignoring re-registration (first seen wins).
-    fn register_target(&mut self, target: TargetId, first_seen: Timestamp) -> Result<()>;
-
+/// The read side of the store: the queries tools and reports need. Implemented by both
+/// [`Store`] (the writer is the only safe reader while the host runs — the watch view's
+/// queries are answered through it) and [`crate::QueryStore`] (reads after the host
+/// stops). Reports like the situation gatherer are generic over it.
+pub trait ReadStore {
     /// All registered targets, oldest first.
     fn targets(&self) -> Result<Vec<TargetInfo>>;
+
+    /// Every series the store knows. `labels` comes back as stored (JSON text).
+    fn series(&self) -> Result<Vec<SeriesRow>>;
+
+    /// Points of one series with `range.start <= ts < range.end`, time-ordered.
+    fn points(&self, series: SeriesId, range: Range<Timestamp>) -> Result<Vec<Point>>;
+
+    /// Events of one target with `range.start <= ts < range.end`, time-ordered.
+    fn events(&self, target: &TargetId, range: Range<Timestamp>) -> Result<Vec<Event>>;
+
+    /// The artifact index, newest first.
+    fn artifacts(&self) -> Result<Vec<ArtifactRow>>;
+
+    /// One artifact's per-type aggregates, name order.
+    fn snapshot_types(&self, artifact: &str) -> Result<Vec<SnapshotTypeRow>>;
+}
+
+/// Durable store for points, events and target metadata. All methods are synchronous
+/// (D13); the host's writer thread is the single writer of the store file.
+pub trait Storage: ReadStore + Send {
+    /// Registers a target, ignoring re-registration (first seen wins).
+    fn register_target(&mut self, target: TargetId, first_seen: Timestamp) -> Result<()>;
 
     /// Registers series descriptors, ignoring ones already present. The descriptor's
     /// target must be registered first — `series.target` references `targets.id`.
@@ -105,26 +126,14 @@ pub trait Storage: Send {
     /// Appends a batch of events; same batching rules as [`Storage::insert_points`].
     fn insert_events(&mut self, events: &[Event]) -> Result<()>;
 
-    /// Points of one series with `range.start <= ts < range.end`, time-ordered.
-    fn points(&self, series: SeriesId, range: Range<Timestamp>) -> Result<Vec<Point>>;
-
-    /// Events of one target with `range.start <= ts < range.end`, time-ordered.
-    fn events(&self, target: &TargetId, range: Range<Timestamp>) -> Result<Vec<Event>>;
-
     /// Indexes one artifact file. Idempotent on `path`: re-indexing the same file is a
     /// no-op.
     fn index_artifact(&mut self, artifact: &ArtifactRow) -> Result<()>;
-
-    /// The artifact index, newest first.
-    fn artifacts(&self) -> Result<Vec<ArtifactRow>>;
 
     /// Records one artifact's per-type aggregates (P2-5). Re-recording the same
     /// artifact replaces the old rows (keyed on artifact + type name), so re-running
     /// analysis never duplicates them.
     fn insert_snapshot_types(&mut self, rows: &[SnapshotTypeRow]) -> Result<()>;
-
-    /// One artifact's per-type aggregates, name order.
-    fn snapshot_types(&self, artifact: &str) -> Result<Vec<SnapshotTypeRow>>;
 }
 
 /// Parses a stored target id; a corrupt row fails the query instead of being silently

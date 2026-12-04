@@ -18,7 +18,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use wolf_contract::{Event, Point, SeriesDescriptor, SeriesId, TargetId, Timestamp};
-use wolf_storage::{Storage, TargetInfo};
+use wolf_storage::{ArtifactRow, Storage, TargetInfo};
 
 use crate::stats::HostStats;
 
@@ -64,6 +64,12 @@ pub enum QueryOp {
         series: SeriesId,
         range: Range<Timestamp>,
     },
+    /// The artifact index (newest first) — the snapshots known to the store.
+    Artifacts,
+    /// The situation report (P3-1) of one target, pre-rendered to display lines:
+    /// gathering needs the series catalogue plus several point/event ranges, so it
+    /// runs as one composite query on the writer thread.
+    Situation { target: TargetId, window_secs: u64 },
 }
 
 /// The answer; errors travel as text — the view only displays them.
@@ -75,6 +81,9 @@ pub enum QueryReply {
     Targets(Vec<TargetInfo>),
     Events(Vec<Event>),
     Points(Vec<Point>),
+    Artifacts(Vec<ArtifactRow>),
+    /// Pre-rendered display lines (the situation report).
+    Lines(Vec<String>),
 }
 
 impl Query {
@@ -88,6 +97,15 @@ impl Query {
             }
             QueryOp::Points { series, range } => {
                 store.points(*series, range.clone()).map(QueryReply::Points)
+            }
+            QueryOp::Artifacts => store.artifacts().map(QueryReply::Artifacts),
+            QueryOp::Situation {
+                target,
+                window_secs,
+            } => {
+                crate::gather_situation(store, target, std::time::Duration::from_secs(*window_secs))
+                    .map(|input| QueryReply::Lines(wolf_analysis::situation(&input)))
+                    .map_err(wolf_storage::Error::Contract)
             }
         };
         let _ = self.reply.send(outcome.map_err(|error| error.to_string()));
@@ -237,5 +255,81 @@ impl<S: Storage> Writer<S> {
             }
         }
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use wolf_storage::Store;
+
+    fn target() -> TargetId {
+        "pid:4812.1760843645@srv-a".parse().expect("valid target")
+    }
+
+    fn writer() -> Writer<Store> {
+        Writer::new(
+            Store::open_in_memory().expect("in-memory store"),
+            Arc::new(HostStats::default()),
+            WriterConfig {
+                flush_interval: Duration::from_secs(60),
+            },
+        )
+    }
+
+    fn ask(writer: &mut Writer<Store>, op: QueryOp) -> QueryOutcome {
+        let (tx, rx) = mpsc::channel();
+        writer.handle(StoreOp::Query(Query { op, reply: tx }));
+        rx.recv().expect("the writer answers in place")
+    }
+
+    #[test]
+    fn artifacts_query_reads_the_index() {
+        let mut writer = writer();
+        writer.handle(StoreOp::Register {
+            target: target(),
+            first_seen: Timestamp::from_nanos(1),
+            descriptors: Box::new([]),
+        });
+        let row = ArtifactRow {
+            path: "h_4812_x.briefcase".to_owned(),
+            kind: "briefcase".to_owned(),
+            target: target(),
+            ts: Timestamp::from_nanos(2),
+            command_id: None,
+            reason: "test".to_owned(),
+            size_bytes: 1_000,
+            objects: 42,
+            pause_ms: 1.0,
+        };
+        writer.store.index_artifact(&row).expect("index");
+        let QueryReply::Artifacts(artifacts) = ask(&mut writer, QueryOp::Artifacts).expect("ok")
+        else {
+            panic!("expected artifacts");
+        };
+        assert_eq!(artifacts, vec![row]);
+    }
+
+    #[test]
+    fn situation_query_renders_the_report_lines() {
+        let mut writer = writer();
+        writer.handle(StoreOp::Register {
+            target: target(),
+            first_seen: Timestamp::from_nanos(1),
+            descriptors: Box::new([]),
+        });
+        let QueryReply::Lines(lines) = ask(
+            &mut writer,
+            QueryOp::Situation {
+                target: target(),
+                window_secs: 3600,
+            },
+        )
+        .expect("ok") else {
+            panic!("expected lines");
+        };
+        let text = lines.join("\n");
+        assert!(text.contains("4812"), "the report names the target: {text}");
     }
 }
