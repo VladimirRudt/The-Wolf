@@ -10,7 +10,7 @@ small, pre-computed answers about *what happened and why* instead of raw data du
 **Status: early development.** Working today: attach to .NET 6+ processes, live GC/EventCounter
 telemetry + OS memory, single-file storage (`storage.duckdb`) holding every session for
 cross-session comparison. Heap snapshots (`.briefcase`), analysis, rules and the MCP
-server are on the [roadmap](docs/roadmap.md).
+server are in progress.
 
 ## Quickstart
 
@@ -48,9 +48,9 @@ prerequisites.
   full resolution.
 - **Everything is versioned** (wire protocols, file formats) from day one.
 
-The design rationale lives in [docs/architecture.md](docs/architecture.md); the collector
-spec in [docs/collector-dotnet.md](docs/collector-dotnet.md); scalability reasoning in
-[docs/scalability-notes.md](docs/scalability-notes.md).
+The collector spec lives in [docs/collector-dotnet.md](docs/collector-dotnet.md); scalability
+reasoning in [docs/scalability-notes.md](docs/scalability-notes.md). The review plan for the
+first version is in [docs/review-plan.md](docs/review-plan.md).
 
 ## Repository layout
 
@@ -66,7 +66,7 @@ crates/
   wolf-briefcase   heap snapshot file format (later phases)
 samples/           .NET 10 apps with known memory behaviour (see samples/README.md)
 testdata/          recorded golden streams for parser tests
-docs/              architecture, collector spec, roadmap, scalability notes
+docs/              collector spec, briefcase format, scalability notes, review plan
 ```
 
 ## License
