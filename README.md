@@ -48,9 +48,9 @@ prerequisites.
   full resolution.
 - **Everything is versioned** (wire protocols, file formats) from day one.
 
-The collector spec lives in [docs/collector-dotnet.md](docs/collector-dotnet.md); scalability
-reasoning in [docs/scalability-notes.md](docs/scalability-notes.md). The review plan for the
-first version is in [docs/review-plan.md](docs/review-plan.md).
+The collector spec lives in [docs/collector-dotnet.md](docs/collector-dotnet.md).
+Current product direction work is tracked in
+[docs/llm-dev-investigation.md](docs/llm-dev-investigation.md).
 
 ## Repository layout
 
